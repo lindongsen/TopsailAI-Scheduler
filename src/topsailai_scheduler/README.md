@@ -115,7 +115,11 @@ such as `mock`.
 ## Version
 
 `VERSION` holds the bare upstream version and is the only source of truth. The
-scheme is shared with the other TopsailAI repositories.
+real file lives at the repository root; this project folder carries a relative
+symlink `../../VERSION` pointing back at it. The scheme is shared with the other
+TopsailAI repositories, but the file location is not: the repository is the
+release unit here, so the version file sits at the root and the root `Makefile`
+forwards every goal to this folder's `Makefile`.
 
 | Build | Version string |
 |---|---|

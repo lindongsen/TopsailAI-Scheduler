@@ -139,8 +139,17 @@ tree_state() {
 }
 
 # dev prints the development version.
+#
+# The base version is resolved into a variable before it is used, not inlined as
+# `$(base)` inside the printf. A command substitution runs in a subshell, so a
+# `fail` inside it exits only that subshell: the printf still ran and printed
+# `-0.dev<time>.<commit>` with an empty base. Measured 2026-12-13: with VERSION
+# unreadable, `make build` exited 0 and the guard reported a match for
+# `-0.dev20261212230634.9543677`. That is fail-open, and it became reachable once
+# the project folder's VERSION became a symlink that can dangle.
 dev() {
-    printf '%s-0.dev%s.%s' "$(base)" "$(commit_time)" "$(commit_short)"
+    base_version=$(base)
+    printf '%s-0.dev%s.%s' "$base_version" "$(commit_time)" "$(commit_short)"
 }
 
 # release prints the release version for a revision.
@@ -155,7 +164,10 @@ release() {
     esac
     [ "$revision" != "0" ] ||
         fail "REVISION must be 1 or greater; 0 is the development revision"
-    printf '%s-%s' "$(base)" "$revision"
+    # Resolved into a variable for the same reason as in dev(): a failure inside
+    # a command substitution would not stop the printf.
+    base_version=$(base)
+    printf '%s-%s' "$base_version" "$revision"
 }
 
 # stamp writes the build stamp that declares what an artifact is.
@@ -182,13 +194,18 @@ stamp() {
     esac
 
     built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    # The base version is resolved before the stamp is written, for the same
+    # reason as in dev(): a `fail` inside a command substitution exits only the
+    # subshell, so the stamp would be written with an empty base_version instead
+    # of the write being refused.
+    base_version=$(base)
     mkdir -p "$(dirname -- "$path")"
     # Written whole, never appended: an append onto a previous stamp would leave
     # two `version=` lines and the reader would take whichever came first.
     {
         printf '# Written by scripts/version.sh. Do not edit.\n'
         printf 'version=%s\n' "$version"
-        printf 'base_version=%s\n' "$(base)"
+        printf 'base_version=%s\n' "$base_version"
         printf 'scheme=%s\n' "$scheme"
         printf 'commit=%s\n' "$(commit)"
         printf 'commit_short=%s\n' "$(commit_short)"

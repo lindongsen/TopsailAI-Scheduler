@@ -30,9 +30,21 @@ with `vcs.modified=true` while `HEAD` was `be84bc5`. The running code was not in
 ## Source of truth
 
 `VERSION` holds the bare upstream version, currently `0.1.0`. It is the only
-source of truth. It lives at the project folder, matching TopsailAI-Data and
-TopsailAI-Agent-Cluster, whose project folders are also subdirectories of their
-repositories.
+source of truth. The real file lives at the **repository root**, and the project
+folder carries a relative symlink `../../VERSION` pointing back at it, so one
+fact still lives in one file.
+
+The repository is the release unit: one repository, one product, one version, one
+tag. `src/topsailai_scheduler/` is code organisation, never a release boundary, so
+a version file buried there would make the release boundary follow the code
+layout. The root `Makefile` forwards every goal to the project `Makefile`, which
+keeps the real build logic.
+
+This intentionally diverges from TopsailAI-Data and TopsailAI-Agent-Cluster, which
+still keep `VERSION` inside their project folders. The divergence is deliberate,
+not an oversight: those repositories have not been migrated yet, and a symlink is
+used here precisely so that a later migration in either direction stays a
+one-file change.
 
 `scripts/version.sh` is the single implementation of the arithmetic. The
 Makefile, the guard and the release chain all call it. A second copy of the

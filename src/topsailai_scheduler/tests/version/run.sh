@@ -480,6 +480,122 @@ check_clean_removes_the_stamp() {
 	(cd "${PROJECT_ROOT}" && make build) >"${WORK}/out" 2>&1
 	assert_exit 0 "$?" "the rebuild after clean succeeds"
 }
+# check_version_layout verifies the repository is the release unit.
+#
+# The real VERSION lives at the repository root, and the project folder's VERSION
+# is a relative symlink to it. A copy would be a second source of truth that
+# diverges silently, and an absolute symlink would break in every other checkout.
+check_version_layout() {
+	printf '\n[version layout]\n'
+
+	repo_version="${REPO_ROOT}/VERSION"
+	project_version="${PROJECT_ROOT}/VERSION"
+
+	if [ -f "${repo_version}" ] && [ ! -L "${repo_version}" ]; then
+		pass "the real VERSION is a regular file at the repository root"
+	else
+		fail "the real VERSION is a regular file at the repository root" "missing or not a regular file: ${repo_version}"
+	fi
+
+	if [ -L "${project_version}" ]; then
+		pass "the project folder's VERSION is a symlink"
+	else
+		fail "the project folder's VERSION is a symlink" "it is not a symlink: ${project_version}"
+	fi
+
+	# The link target must be relative. An absolute target names one checkout on
+	# one machine and breaks everywhere else, which is the same defect as a
+	# hardcoded path.
+	target="$(readlink "${project_version}" 2>/dev/null || true)"
+	assert_equals "../../VERSION" "${target}" "the symlink target is relative"
+
+	# Both paths must resolve to the same bytes, so there is one fact in one file.
+	assert_equals "$(cat "${repo_version}")" "$(cat "${project_version}")" "the symlink resolves to the root VERSION content"
+
+	# The derivation must read through the symlink, which is what makes the move
+	# safe for every caller that still names the project folder.
+	assert_equals "0.1.0" "$(sh "${VERSION_SH}" base)" "version.sh reads the version through the symlink"
+
+	# The release gate reads VERSION from HEAD. `HEAD:VERSION` is repository-root
+	# relative and returns the real blob; `HEAD:./VERSION` returns the symlink's
+	# target text. Measured 2026-12-13: the latter printed `../../VERSION`, which
+	# would have made the gate compare the link text against `0.1.0` and refuse
+	# every release with a misleading message.
+	#
+	# The invariant asserted here holds in both states of the tree. Before the
+	# root VERSION is committed, `HEAD:VERSION` is legitimately empty and the gate
+	# must refuse; after the commit it must be `0.1.0`. What must never happen is
+	# the link text, so that is the assertion that carries the meaning.
+	committed="$(git -C "${REPO_ROOT}" show HEAD:VERSION 2>/dev/null | tr -d '[:space:]')"
+	assert_not_matches '^\.\./' "${committed}" "HEAD:VERSION never returns the symlink target text"
+
+	if git -C "${REPO_ROOT}" cat-file -e "HEAD:VERSION" 2>/dev/null; then
+		assert_equals "0.1.0" "${committed}" "HEAD:VERSION returns the committed version"
+	else
+		# Not committed yet: the gate must refuse rather than compare against an
+		# empty string and pass. This is the fail-closed behaviour, not a skip.
+		sh "${RELEASE_CHECK}" >"${WORK}/out" 2>&1
+		assert_exit 1 "$?" "the release gate refuses while the root VERSION is uncommitted"
+
+		# The gate checks the dirty tree before it reads VERSION, so the message
+		# naming the missing VERSION is only reachable on a clean tree. Asserting
+		# it unconditionally would fail for a reason unrelated to the layout.
+		if [ -z "$(git -C "${REPO_ROOT}" status --porcelain)" ]; then
+			assert_contains "$(cat "${WORK}/out")" "HEAD does not contain VERSION" "the refusal names the missing committed VERSION"
+		else
+			pass "the tree is dirty, so the gate refuses before reading VERSION"
+		fi
+	fi
+}
+
+# check_root_makefile_forwards verifies the repository-root Makefile forwards to
+# the project Makefile without becoming a second build system.
+#
+# The forwarding is proven by behaviour, not by grepping for a string: a grep
+# proves the text exists, not that the goal reaches the project.
+check_root_makefile_forwards() {
+	printf '\n[root Makefile forwards]\n'
+
+	root_makefile="${REPO_ROOT}/Makefile"
+	if [ -f "${root_makefile}" ]; then
+		pass "the repository root has a Makefile"
+	else
+		fail "the repository root has a Makefile" "missing: ${root_makefile}"
+		return
+	fi
+
+	# `make -n` must reach the project's recipe and print it. The sub-make
+	# inherits -n through MAKEFLAGS, so the recipe is printed and not run.
+	(cd "${REPO_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make -n build) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "make -n build at the root exits 0"
+	assert_contains "$(cat "${WORK}/out")" "go build -o ../bin/topsailai_scheduler ./main" "the root forwards the build recipe"
+
+	# A dry run must not build. The stamp's mtime is the witness: a real build
+	# rewrites it, a dry run leaves it alone.
+	if [ -f "${STAMP}" ]; then
+		before="$(stat -c %Y "${STAMP}" 2>/dev/null || stat -f %m "${STAMP}")"
+		(cd "${REPO_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make -n build) >"${WORK}/out" 2>&1
+		after="$(stat -c %Y "${STAMP}" 2>/dev/null || stat -f %m "${STAMP}")"
+		assert_equals "${before}" "${after}" "make -n build at the root rewrites no stamp"
+	else
+		fail "the stamp exists for the dry-run check" "run make build first"
+	fi
+
+	# A command-line variable must reach the project Makefile, because the
+	# release chain passes REVISION that way.
+	(cd "${REPO_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make -n release-check REVISION=2) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "make -n release-check at the root exits 0"
+	assert_contains "$(cat "${WORK}/out")" "scripts/release-check.sh 2" "a command-line variable reaches the project recipe"
+
+	# The release goal must stay a dry run at the root as well. A recipe line
+	# containing $(MAKE) executes even under -n, so this is the check that proves
+	# the forwarder did not turn a rehearsal into a release.
+	before_tags="$(tag_count)"
+	(cd "${REPO_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make -n release) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "make -n release at the root exits 0"
+	assert_equals "${before_tags}" "$(tag_count)" "make -n release at the root creates no tag"
+}
+
 
 main() {
 	printf 'version contract tests\n'
@@ -502,6 +618,8 @@ main() {
 	check_release_check_refuses_a_bad_revision
 	check_override_lock
 	check_clean_removes_the_stamp
+	check_version_layout
+	check_root_makefile_forwards
 
 	summary
 }

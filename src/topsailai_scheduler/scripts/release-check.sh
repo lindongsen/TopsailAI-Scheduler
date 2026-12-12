@@ -47,7 +47,16 @@ fi
 # VERSION must be in HEAD, and the file must equal the committed value. A tag
 # names a commit; if the commit's VERSION differs from the file, the tag would
 # describe a version that commit does not contain.
-committed_version=$(git -C "$PROJECT_ROOT" show HEAD:./VERSION 2>/dev/null | tr -d '[:space:]') ||
+#
+# The path is `HEAD:VERSION`, which is repository-root relative, and NOT
+# `HEAD:./VERSION`, which is relative to the working directory. The project
+# folder's VERSION is a symlink to the real file at the repository root, and
+# `git show` prints a symlink's target text rather than the content it points
+# at. Measured 2026-12-13: `git -C src/topsailai_scheduler show HEAD:./VERSION`
+# printed `../../VERSION`, so this gate would have compared the link text
+# against `0.1.0` and refused every release with a misleading message about the
+# committed version. `HEAD:VERSION` prints `0.1.0`.
+committed_version=$(git -C "$PROJECT_ROOT" show HEAD:VERSION 2>/dev/null | tr -d '[:space:]') ||
     fail "HEAD does not contain VERSION; commit it before releasing"
 
 if [ "$committed_version" != "$base_version" ]; then
