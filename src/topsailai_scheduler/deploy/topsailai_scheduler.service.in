@@ -34,6 +34,25 @@ Environment=SCHEDULER_DEFAULT_PROVIDER_PATH=@SCHEDULER_HOME@/providers/scheduler
 # a second rotation scheme of its own.
 Environment=SCHEDULER_LOG_OUTPUT=stdout
 
+# glab requests org.freedesktop.secrets on every invocation. Without a bus
+# address, dbus-launch --autolaunch starts a fresh session bus plus a
+# gnome-keyring-daemon for each call, and both are orphaned to PID 1 when glab
+# exits. Measured 2026-12-04: 601 such pairs, 633 MB, and every inotify instance
+# the UID was allowed. Pointing at a nonexistent socket makes the lookup fail
+# fast, so glab proceeds without a keyring; its output is byte-identical either
+# way. Verified: five glab runs added 7 daemons without this line and 0 with it.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent-bus-socket
+
+# The guard above only reaches a child that inherits this unit's environment.
+# The agent's exec_cmd builds a whitelist instead of inheriting, and that
+# whitelist drops DBUS_SESSION_BUS_ADDRESS, so every glab call the scheduled
+# task makes still autolaunched a pair. Measured 2026-12-06: six fresh pairs in
+# this cgroup while the main process carried the dead-bus address.
+# TOPSAILAI_CMD_ENV_KEYS is the existing escape hatch that build_env() appends
+# to its whitelist, so naming the key here carries the guard through exec_cmd
+# without touching source code.
+Environment=TOPSAILAI_CMD_ENV_KEYS=DBUS_SESSION_BUS_ADDRESS
+
 # ExecStart points at the Makefile build output in bin/, so a rebuild is picked
 # up by restarting the service rather than by editing this unit.
 ExecStart=@SCHEDULER_HOME@/bin/topsailai_scheduler run

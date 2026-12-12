@@ -3,6 +3,25 @@
 # Every target is a thin wrapper around the Go toolchain so the same commands
 # work locally and in CI. The built binary goes to bin/ so it has one predictable
 # location; test artifacts go to .tmp/ so the source tree stays clean.
+#
+# Version contract, shared with TopsailAI, TopsailAI-Data and
+# TopsailAI-Agent-Cluster:
+#
+#   VERSION holds the bare upstream version (0.1.0) and is the only source of
+#   truth. A development build is <VERSION>-0.dev<UTC commit time>.<short
+#   commit>. A release is <VERSION>-<REVISION>, where REVISION is a Debian
+#   packaging revision defaulting to 1. The revision is never injected into the
+#   binary, because a binary claiming a version that was never released is worse
+#   than one that says it is a development build.
+#
+#   A plain build is always a development build. Releasing is a separate,
+#   explicit command, because one entry point is the only way two people cannot
+#   release one version with different revisions.
+#
+# The scheduler ships no deb and no image: it deploys as a systemd unit whose
+# ExecStart is bin/topsailai_scheduler. The artifact that states what a build is
+# is therefore the build stamp beside the binary, bin/topsailai_scheduler.version,
+# which is the analogue of a deb's Version field.
 
 # GO is overridable so a specific toolchain can be selected without editing.
 GO ?= go
@@ -10,20 +29,78 @@ GO ?= go
 # different toolchain mid-build.
 export GOTOOLCHAIN := local
 
+# PROJECT_HOME is the directory holding this Makefile, so every path below is
+# absolute and does not depend on where make was invoked.
+PROJECT_HOME := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 # BIN is the built scheduler binary. It lives in bin/ so the systemd unit and
 # every script can name one stable path instead of a build-internal folder.
 BIN := bin/topsailai_scheduler
+# STAMP declares the identity of the build beside the binary. It is gitignored
+# with bin/, because it describes one build rather than the source.
+STAMP := bin/topsailai_scheduler.version
 # COVERPROFILE is the coverage output, kept out of the source tree.
 COVERPROFILE := .tmp/coverage.out
 
-.PHONY: all build test cover vet fmt check clean run restart service
+# The version arithmetic lives in one script. A second copy here would be a
+# second thing to get wrong, and the two copies would disagree silently.
+VERSION_SH := scripts/version.sh
+VERIFY_VERSION_SH := scripts/verify-version.sh
+RELEASE_CHECK_SH := scripts/release-check.sh
+RELEASE_SH := scripts/release.sh
+
+# The release revision. It defaults to 1: 0.x.y-1 is the first packaging of
+# upstream 0.x.y, and -2 means the same upstream version was repackaged because
+# the packaging itself was wrong. It resets to 1 whenever the upstream version
+# changes. It is not a build number, not a release counter, and it is not stored
+# in VERSION or encoded in the tag name. State it only when it differs from 1.
+REVISION ?= 1
+
+# The version scheme a development build must use. Locked with `override` on
+# purpose: `make build VERSION_SCHEME=semver-release` must not turn a development
+# build into a release. The release path is `make release` and nothing else, so
+# the public targets carry no parameter that decides a release.
+override VERSION_SCHEME := semver-dev
+# The version a development build must produce, derived from VERSION and the
+# commit time. Locked for the same reason: a caller-supplied expectation would
+# make the guard compare the artifact against the caller's own claim, which
+# proves nothing about what was built.
+override EXPECTED_VERSION := $(shell sh $(PROJECT_HOME)/$(VERSION_SH) dev 2>/dev/null)
+
+# The version a release produces: 0.x.y-<revision>. A release changes the
+# version string, not only the tag, because a stamp that declares itself a
+# development build is worse than no tag at all.
+RELEASE_VERSION = $(shell sh $(PROJECT_HOME)/$(VERSION_SH) release $(REVISION) 2>/dev/null)
+
+# The release target's own channel into the build recipe. These are private:
+# they are not a public interface, they are not documented as one, and a
+# development build ignores them. The release script sets them on the make
+# command line, which is the only place they are ever assigned. They exist
+# because VERSION_SCHEME and EXPECTED_VERSION are locked with `override`, so a
+# plain command-line assignment to those names is deliberately ignored.
+_RELEASE_SCHEME =
+_RELEASE_EXPECTED =
+# The values the recipes actually use. A development build falls back to the
+# locked development values above; the release path supplies its own.
+_EFFECTIVE_SCHEME = $(if $(_RELEASE_SCHEME),$(_RELEASE_SCHEME),$(VERSION_SCHEME))
+_EFFECTIVE_EXPECTED = $(if $(_RELEASE_EXPECTED),$(_RELEASE_EXPECTED),$(EXPECTED_VERSION))
+
+.PHONY: all build test cover vet fmt check clean run restart service \
+	version verify-version release-check release release-dry-run \
+	test-version test-version-negative
 
 all: check
 
-# build compiles the scheduler binary.
+# build compiles the scheduler binary and writes the stamp that declares what it
+# is, then verifies the two agree.
+#
+# The verification is part of the build rather than a separate step because a
+# binary without a matching stamp is an artifact nobody can identify, and the
+# moment to notice that is while the build is still in hand.
 build:
 	@mkdir -p bin
 	cd src && $(GO) build -o ../$(BIN) ./main
+	@sh $(VERSION_SH) stamp $(STAMP) $(_EFFECTIVE_SCHEME) "$(_EFFECTIVE_EXPECTED)" >/dev/null
+	@sh $(VERIFY_VERSION_SH)
 
 # test runs every test with the race detector.
 test:
@@ -48,6 +125,22 @@ fmt:
 # check is the full local gate.
 check: fmt vet test
 
+# test-version runs the version-contract suite.
+#
+# It is a separate target rather than part of `check` because it builds the
+# binary and inspects its toolchain metadata, which a read-only sandbox cannot
+# do. `check` stays the pure Go gate so an existing caller keeps its meaning.
+test-version:
+	@bash tests/version/run.sh
+
+# test-version-negative proves the suite fails when the guard is wrong-shaped.
+#
+# A suite that passes against a broken guard protects nothing, so this is the
+# check that gives the suite its value. It runs the whole suite several times and
+# takes a few minutes.
+test-version-negative:
+	@bash tests/version/negative.sh
+
 # run starts the daemon from the project root.
 run: build
 	./$(BIN) run
@@ -64,6 +157,46 @@ restart: build
 service:
 	systemctl status topsailai_scheduler --no-pager
 
+# version prints the development version this tree would build.
+version:
+	@sh $(VERSION_SH) dev
+
+# verify-version checks that the stamp beside the binary describes the binary.
+#
+# It is a separate target as well as a build step, so a stale artifact can be
+# checked without rebuilding it, and so a test can run the guard directly.
+verify-version:
+	@sh $(VERIFY_VERSION_SH)
+
+# release-check verifies the mechanical release conditions and refuses when any
+# fails. It is read-only and safe to run at any time.
+release-check:
+	@sh $(RELEASE_CHECK_SH) $(REVISION)
+
+# release builds, verifies, tags and pushes one authorised release.
+#
+# The whole chain lives in scripts/release.sh, and this recipe contains no
+# `$(MAKE)`. That is deliberate and load-bearing: make executes a recipe line
+# containing `$(MAKE)` even under `-n`, so a release target written that way
+# would create and push the tag during a dry run. TopsailAI-Agent-Cluster hit
+# that accident for real. With the chain in a script, `make -n release` prints
+# one line and executes nothing.
+#
+# Rehearse with `make release-dry-run`, which performs every read-only check and
+# prints the commands without running them.
+release:
+	@sh $(RELEASE_SH) $(REVISION)
+
+# release-dry-run is the rehearsal for release. It proves the conditions hold
+# and the version is right; it proves nothing about whether the build succeeds
+# or the push is accepted.
+release-dry-run:
+	@sh $(RELEASE_SH) --dry-run $(REVISION)
+
 # clean removes build and test artifacts.
+#
+# The stamp is removed with the binary: a stamp left behind would describe a
+# binary that no longer exists, and the next guard run would compare a fresh
+# binary against a stale claim.
 clean:
-	rm -rf $(BIN) .tmp/coverage.out
+	rm -rf $(BIN) $(STAMP) .tmp/coverage.out

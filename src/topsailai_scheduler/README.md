@@ -112,6 +112,43 @@ shipped `scheduler-provider-topsailai` launches an agent and ignores `command`; 
 task that wants to run a specific executable points at a provider that runs one,
 such as `mock`.
 
+## Version
+
+`VERSION` holds the bare upstream version and is the only source of truth. The
+real file lives at the repository root; this project folder carries a relative
+symlink `../../VERSION` pointing back at it. The scheme is shared with the other
+TopsailAI repositories, but the file location is not: the repository is the
+release unit here, so the version file sits at the root and the root `Makefile`
+forwards every goal to this folder's `Makefile`.
+
+| Build | Version string |
+|---|---|
+| `make build` | `<VERSION>-0.dev<UTC commit time>.<short commit>` |
+| `make release` | `<VERSION>-<REVISION>`, `REVISION` defaulting to 1 |
+
+A plain build is always a development build. The revision is a Debian packaging
+revision, not a build number: it is recorded in the release stamp only, never in
+`VERSION`, never in the tag name, and never in the binary.
+
+```bash
+make version            # the development version this tree would build
+make verify-version     # check the stamp beside the binary describes the binary
+make release-check      # the mechanical release conditions, read-only
+make release-dry-run    # rehearse a release; creates no tag and pushes nothing
+make release            # build, verify, tag and push one release
+```
+
+`make build` writes `bin/topsailai_scheduler.version` beside the binary and then
+verifies the two agree. The stamp is the scheduler's analogue of a deb's `Version`
+field: the artifact that states what the build is. The guard compares it against
+the commit and tree state the Go toolchain embedded in the binary, so a stamp left
+beside a different binary is detected rather than trusted.
+
+`make -n release` is safe: the release chain lives in `scripts/release.sh`, and the
+recipe contains no `$(MAKE)`. A recipe line containing `$(MAKE)` executes even
+under `-n`, which would create and push the tag a dry run was only meant to
+preview.
+
 ## Documentation
 
 | Document | Contents |
@@ -122,6 +159,7 @@ such as `mock`.
 | `docs/Seam.md` | The control contract, the launcher seam, and the provider seam. |
 | `docs/Provider_Contract.md` | The standard a provider implements, written for a provider author. |
 | `docs/Deployment.md` | The systemd unit, how to install and update it, and the single-instance guard. |
+| `docs/Version.md` | The version contract, the build stamp, the guard, and the release chain. |
 
 ## What the scheduler is responsible for
 
