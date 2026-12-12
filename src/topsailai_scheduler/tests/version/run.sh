@@ -342,6 +342,72 @@ check_rehearsal_plan_in_clean_repository() {
 	fi
 }
 
+# check_guard_accepts_a_clean_tree proves the guard accepts a build made from a
+# committed, unmodified tree.
+#
+# This case is separate from every other guard check because it is the one that
+# a dirty working tree hides. Measured 2026-12-12: the guard accepted only
+# `vcs.modified=true` and an absent field, so it rejected every clean build with
+# "unreadable vcs.modified 'false'". The whole suite passed while the change was
+# uncommitted, because the tree was dirty and the binary therefore reported
+# `true`; the defect appeared only after the commit, when the tree became clean.
+# A suite that never builds from a clean tree cannot see that class of bug.
+#
+# The fixture is a throwaway repository holding VERSION, scripts/ and a minimal
+# Go module, so the build needs no dependency and no network.
+check_guard_accepts_a_clean_tree() {
+	printf '\n[guard accepts a clean tree]\n'
+
+	clean="${WORK}/clean-build"
+	mkdir -p "${clean}/scripts" "${clean}/src/main"
+	cp "${PROJECT_ROOT}/VERSION" "${clean}/VERSION"
+	cp "${PROJECT_ROOT}"/scripts/*.sh "${clean}/scripts/"
+	# bin/ must be ignored exactly as the real project ignores it. Without this
+	# the fixture's own build output makes the tree dirty, the stamp records
+	# `dirty`, the binary reports `clean`, and the guard fails for a reason that
+	# has nothing to do with the code under test. Measured 2026-12-12: the first
+	# version of this fixture omitted the ignore file and failed with "stamp tree
+	# state 'dirty' does not match the binary 'clean'".
+	printf '/bin/\n' >"${clean}/.gitignore"
+	printf 'module cleanbuild\n\ngo 1.21\n' >"${clean}/go.mod"
+	# The entry point is a `main` package directory, matching the real project,
+	# where the build runs `go build ./main`. A bare main.go in src/ fails with
+	# "stat .../src/main: directory not found".
+	printf 'package main\n\nfunc main() {}\n' >"${clean}/src/main/main.go"
+
+	git -C "${clean}" init -q
+	git -C "${clean}" config user.email "test@example.invalid"
+	git -C "${clean}" config user.name "version contract test"
+	git -C "${clean}" add VERSION scripts go.mod src .gitignore
+	git -C "${clean}" commit -q -m "test fixture"
+
+	# The tree must be clean for this check to mean anything. If the fixture
+	# itself were dirty the binary would report `true` and the clean path would
+	# go untested again.
+	if [ -n "$(git -C "${clean}" status --porcelain)" ]; then
+		fail "the clean fixture is clean" "the fixture repository is dirty"
+		return
+	fi
+	pass "the clean fixture is clean"
+
+	mkdir -p "${clean}/bin"
+	(cd "${clean}/src" && go build -o ../bin/topsailai_scheduler ./main) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "the clean fixture builds"
+
+	# The stamp is written by the same script the Makefile uses, so the test
+	# exercises the real writer rather than a hand-made file.
+	sh "${clean}/scripts/version.sh" stamp "${clean}/bin/topsailai_scheduler.version" \
+		semver-dev "$(sh "${clean}/scripts/version.sh" dev)" >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "the clean fixture writes a stamp"
+
+	sh "${clean}/scripts/verify-version.sh" >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "the guard accepts a build from a clean tree"
+
+	output="$(cat "${WORK}/out")"
+	assert_contains "${output}" "(clean)" "the guard reports the tree as clean"
+	assert_contains "${output}" "matches topsailai_scheduler" "the guard names the binary it checked"
+}
+
 # check_release_check_refuses_a_dirty_tree verifies the gate refuses to release
 # uncommitted work, because the tag would point at a commit without it.
 check_release_check_refuses_a_dirty_tree() {
@@ -430,6 +496,7 @@ main() {
 	check_guard_refuses_a_duplicate_field
 	check_guard_refuses_a_missing_stamp
 	check_guard_refuses_a_missing_binary
+	check_guard_accepts_a_clean_tree
 	check_release_dry_run_is_safe
 	check_release_check_refuses_a_dirty_tree
 	check_release_check_refuses_a_bad_revision

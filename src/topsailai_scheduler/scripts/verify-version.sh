@@ -141,10 +141,18 @@ if [ "$stamp_commit" != "$binary_commit" ]; then
     violated "stamp commit '$stamp_commit' does not match the commit compiled into the binary '$binary_commit'"
 fi
 
-# vcs.modified is printed only when true, so an absent field means clean.
+# vcs.modified is printed explicitly as `true` or `false` by the Go toolchain.
+# An absent field is also treated as clean, because a toolchain that omits the
+# field is reporting that the build was not modified.
+#
+# Measured 2026-12-12: a clean tree prints `vcs.modified=false`, not nothing.
+# The first version of this guard accepted only `true` and the empty string, so
+# it rejected every clean build with "unreadable vcs.modified 'false'" and only
+# worked while the tree happened to be dirty. The defect was invisible until the
+# change was committed and the tree became clean.
 case $binary_modified in
     true) binary_tree_state=dirty ;;
-    '') binary_tree_state=clean ;;
+    false | '') binary_tree_state=clean ;;
     *) violated "binary $BINARY reports an unreadable vcs.modified '$binary_modified'" ;;
 esac
 
