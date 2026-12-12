@@ -1,8 +1,8 @@
 ---
 maintainer: AI
-workspace: /opt/git/ai/lindongsen/TopsailAI-Scheduler
-ProjectFolder: /opt/git/ai/lindongsen/TopsailAI-Scheduler
-ProjectRootFolder: /opt/git/ai/lindongsen/TopsailAI-Scheduler
+workspace: .
+ProjectFolder: .
+ProjectRootFolder: .
 ProjectCode: SCHEDULER
 programming_language: go
 ---
