@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# Executable tests for the scheduler version contract.
+#
+# Every check runs a real command and asserts its exit code and output. Nothing
+# here greps the Makefile for a string: a grep proves the text exists, not that
+# the behaviour does, and the two diverge exactly when a recipe is broken.
+#
+# The suite is safe to run at any time. It never creates a tag, never pushes,
+# never runs `make release`, and never restarts a service. The release path is
+# exercised through its rehearsal mode and through `make -n`, which is the only
+# way to prove a dry run is safe without performing the irreversible step.
+#
+# Usage:
+#   tests/version/run.sh
+#
+# Environment:
+#   GUARD  path to the guard under test. Defaults to scripts/verify-version.sh.
+#          The negative test points this at a deliberately wrong-shaped guard to
+#          prove the suite fails when the guard is broken.
+
+set -u
+
+SUITE_NAME="version contract"
+TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${TEST_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${PROJECT_ROOT}/../.." && pwd)"
+
+# shellcheck source=tests/version/lib.sh
+. "${TEST_DIR}/lib.sh"
+
+VERSION_SH="${PROJECT_ROOT}/scripts/version.sh"
+GUARD="${GUARD:-${PROJECT_ROOT}/scripts/verify-version.sh}"
+RELEASE_CHECK="${PROJECT_ROOT}/scripts/release-check.sh"
+RELEASE_SH="${PROJECT_ROOT}/scripts/release.sh"
+STAMP="${PROJECT_ROOT}/bin/topsailai_scheduler.version"
+BINARY="${PROJECT_ROOT}/bin/topsailai_scheduler"
+
+# WORK is the scratch folder for this run. It lives under the repository's .tmp
+# so nothing is written into the source tree, and it is removed on exit.
+WORK="${REPO_ROOT}/.tmp/version-tests"
+rm -rf "${WORK}"
+mkdir -p "${WORK}"
+trap 'rm -rf "${WORK}"' EXIT
+
+# tag_count reports how many tags the repository has. It is used to prove a dry
+# run created none.
+tag_count() {
+	git -C "${REPO_ROOT}" tag -l | wc -l | tr -d ' '
+}
+
+# check_derivation verifies the version arithmetic against the repository.
+check_derivation() {
+	printf '\n[derivation]\n'
+
+	base="$(sh "${VERSION_SH}" base)"
+	assert_equals "0.1.0" "${base}" "VERSION holds the bare upstream version"
+
+	commit="$(sh "${VERSION_SH}" commit)"
+	head="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+	assert_equals "${head}" "${commit}" "commit is the repository HEAD"
+
+	short="$(sh "${VERSION_SH}" commit-short)"
+	assert_equals "$(git -C "${REPO_ROOT}" rev-parse --short HEAD)" "${short}" "short commit is the abbreviated HEAD"
+
+	commit_time="$(sh "${VERSION_SH}" commit-time)"
+	assert_matches '^[0-9]{14}$' "${commit_time}" "commit time is YYYYMMDDHHMMSS"
+
+	dev="$(sh "${VERSION_SH}" dev)"
+	assert_equals "${base}-0.dev${commit_time}.${short}" "${dev}" "development version is <VERSION>-0.dev<time>.<commit>"
+	# The development version must never look like a release. A release string
+	# carries a bare revision, and a development build claiming one would be
+	# indistinguishable from a published version.
+	assert_not_matches '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' "${dev}" "development version is not a release string"
+
+	release="$(sh "${VERSION_SH}" release)"
+	assert_equals "${base}-1" "${release}" "release version defaults to revision 1"
+
+	release2="$(sh "${VERSION_SH}" release 2)"
+	assert_equals "${base}-2" "${release2}" "release version honours an explicit revision"
+
+	# The revision must never appear in the development version, because a
+	# development build that carries a revision claims a release that was never
+	# made.
+	assert_not_matches '-[0-9]+$' "${dev}" "development version carries no trailing revision"
+}
+
+# check_derivation_refuses_bad_input verifies the arithmetic rejects values that
+# would produce an unusable version.
+check_derivation_refuses_bad_input() {
+	printf '\n[derivation refuses bad input]\n'
+
+	sh "${VERSION_SH}" release 0 >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "revision 0 is refused"
+
+	sh "${VERSION_SH}" release abc >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a non-numeric revision is refused"
+
+	sh "${VERSION_SH}" release -1 >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a negative revision is refused"
+
+	sh "${VERSION_SH}" nonsense >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "an unknown subcommand is refused"
+
+	# A malformed VERSION must be rejected rather than becoming a tag. The check
+	# runs against a copy so the real file is never touched.
+	bad_root="${WORK}/bad-version"
+	mkdir -p "${bad_root}/scripts"
+	cp "${VERSION_SH}" "${bad_root}/scripts/version.sh"
+	printf '1.2.3\n' >"${bad_root}/VERSION"
+	sh "${bad_root}/scripts/version.sh" base >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a non-zero major version is refused"
+
+	printf '0.1\n' >"${bad_root}/VERSION"
+	sh "${bad_root}/scripts/version.sh" base >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a two-component version is refused"
+
+	printf '0.1.0.4\n' >"${bad_root}/VERSION"
+	sh "${bad_root}/scripts/version.sh" base >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a four-component version is refused"
+
+	: >"${bad_root}/VERSION"
+	sh "${bad_root}/scripts/version.sh" base >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "an empty VERSION is refused"
+}
+
+# check_stamp verifies the stamp describes the build beside it.
+check_stamp() {
+	printf '\n[build stamp]\n'
+
+	if [ ! -f "${STAMP}" ]; then
+		fail "the build stamp exists" "run make build first"
+		return
+	fi
+	pass "the build stamp exists"
+
+	stamp_version="$(sed -n 's/^version=//p' "${STAMP}")"
+	expected="$(sh "${VERSION_SH}" dev)"
+	assert_equals "${expected}" "${stamp_version}" "the stamp carries the development version"
+
+	assert_equals "semver-dev" "$(sed -n 's/^scheme=//p' "${STAMP}")" "a plain build stamps the development scheme"
+
+	# The stamp must have exactly one of each field. Two `version=` lines mean
+	# the file was appended to instead of rewritten, and either value could be
+	# the stale one.
+	for field in version base_version scheme commit commit_short commit_time tree_state built_at; do
+		count="$(grep -c "^${field}=" "${STAMP}")"
+		assert_equals "1" "${count}" "the stamp has exactly one '${field}' field"
+	done
+
+	# The stamp's commit must be the commit the binary was built from, read from
+	# the toolchain metadata rather than from the stamp.
+	binary_commit="$(go version -m "${BINARY}" 2>/dev/null | sed -n 's/.*vcs\.revision=//p' | head -1)"
+	assert_equals "$(sed -n 's/^commit=//p' "${STAMP}")" "${binary_commit}" "the stamp commit matches the commit compiled into the binary"
+}
+
+# check_guard_accepts_a_good_build verifies the guard passes on the real build.
+check_guard_accepts_a_good_build() {
+	printf '\n[guard accepts a matching build]\n'
+
+	sh "${GUARD}" >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "the guard accepts the build it just verified"
+	assert_contains "$(cat "${WORK}/out")" "matches" "the guard reports what it matched"
+}
+
+# check_guard_refuses_a_wrong_version verifies a stamp claiming another version
+# is refused. The stamp is copied and edited, so the real build is untouched.
+check_guard_refuses_a_wrong_version() {
+	printf '\n[guard refuses a wrong version]\n'
+
+	wrong="${WORK}/wrong-version.version"
+	sed 's/^version=.*/version=0.1.0-0.dev19700101000000.deadbee/' "${STAMP}" >"${wrong}"
+	sh "${GUARD}" --stamp "${wrong}" >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a stamp with a wrong version is refused"
+	assert_contains "$(cat "${WORK}/out")" "does not match the contract" "the refusal names the version contract"
+}
+
+# check_guard_refuses_a_wrong_commit verifies a stamp describing another commit
+# is refused. This is the check that catches a stale stamp beside a fresh binary.
+check_guard_refuses_a_wrong_commit() {
+	printf '\n[guard refuses a wrong commit]\n'
+
+	wrong="${WORK}/wrong-commit.version"
+	sed 's/^commit=.*/commit=0000000000000000000000000000000000000000/' "${STAMP}" >"${wrong}"
+	sh "${GUARD}" --stamp "${wrong}" >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a stamp with a wrong commit is refused"
+	assert_contains "$(cat "${WORK}/out")" "does not match the commit compiled into the binary" "the refusal names the compiled commit"
+}
+
+# check_guard_refuses_a_wrong_tree_state verifies a stamp claiming a clean tree
+# for a dirty build is refused. A dirty binary contains code that is not in HEAD,
+# and reporting the bare commit would point an investigation at the wrong source.
+check_guard_refuses_a_wrong_tree_state() {
+	printf '\n[guard refuses a wrong tree state]\n'
+
+	actual="$(sed -n 's/^tree_state=//p' "${STAMP}")"
+	if [ "${actual}" = "dirty" ]; then
+		other="clean"
+	else
+		other="dirty"
+	fi
+	wrong="${WORK}/wrong-tree.version"
+	sed "s/^tree_state=.*/tree_state=${other}/" "${STAMP}" >"${wrong}"
+	sh "${GUARD}" --stamp "${wrong}" >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a stamp with a wrong tree state is refused"
+	assert_contains "$(cat "${WORK}/out")" "does not match the binary" "the refusal names the tree state"
+}
+
+# check_guard_refuses_a_duplicate_field verifies a stamp with two version lines
+# is refused rather than silently resolved.
+check_guard_refuses_a_duplicate_field() {
+	printf '\n[guard refuses a duplicate field]\n'
+
+	wrong="${WORK}/duplicate.version"
+	cp "${STAMP}" "${wrong}"
+	printf 'version=0.1.0-0.dev19700101000000.deadbee\n' >>"${wrong}"
+	sh "${GUARD}" --stamp "${wrong}" >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "a stamp with two version fields is refused"
+	assert_contains "$(cat "${WORK}/out")" "must have exactly one" "the refusal names the duplicate field"
+}
+
+# check_guard_refuses_a_missing_stamp verifies a missing input is reported as
+# "could not check" rather than "checked and fine".
+check_guard_refuses_a_missing_stamp() {
+	printf '\n[guard refuses a missing stamp]\n'
+
+	sh "${GUARD}" --stamp "${WORK}/does-not-exist.version" >"${WORK}/out" 2>&1
+	assert_exit 2 "$?" "a missing stamp exits 2, not 0"
+	assert_contains "$(cat "${WORK}/out")" "run make build first" "the refusal says how to fix it"
+}
+
+# check_guard_refuses_a_missing_binary verifies the same for a missing binary.
+check_guard_refuses_a_missing_binary() {
+	printf '\n[guard refuses a missing binary]\n'
+
+	sh "${GUARD}" --binary "${WORK}/does-not-exist" >"${WORK}/out" 2>&1
+	assert_exit 2 "$?" "a missing binary exits 2, not 0"
+}
+
+# check_release_dry_run_is_safe verifies the rehearsal creates no tag and pushes
+# nothing, and that `make -n release` executes nothing.
+#
+# Two different proofs are needed, because the real tree is dirty while this
+# change is uncommitted and the gate correctly refuses before printing a plan:
+#
+#   1. In the real repository, `make -n release` must print one line and execute
+#      nothing, and the rehearsal must refuse without creating a tag.
+#
+#   2. In a clean throwaway repository, the rehearsal must reach its plan and
+#      print the exact commands, still without creating a tag. Without this the
+#      plan-printing path would never be executed by any test.
+check_release_dry_run_is_safe() {
+	printf '\n[release rehearsal is safe]\n'
+
+	before="$(tag_count)"
+
+	# `make -n` must print one line and execute nothing. A recipe containing
+	# `$(MAKE)` would execute even under -n, which is the accident this design
+	# avoids.
+	#
+	# MAKELEVEL and MAKEFLAGS are cleared for the nested make. When this suite is
+	# started by `make test-version`, the outer make exports MAKELEVEL=1, and a
+	# make at level 1 or deeper prints "Entering directory" and "Leaving
+	# directory" around the recipe by default. Those lines come from the outer
+	# invocation, not from the recipe, so counting them would measure the
+	# caller's make level instead of the release target. Measured 2026-12-12:
+	# the assertion passed standalone and failed under `make test-version` with
+	# "expected [1], got [3]" for exactly this reason. Clearing MAKEFLAGS alone
+	# was not enough, because the directory lines are triggered by MAKELEVEL.
+	(cd "${PROJECT_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make -n release) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "make -n release exits 0"
+	assert_equals "1" "$(grep -c . "${WORK}/out")" "make -n release prints exactly one line"
+	assert_contains "$(cat "${WORK}/out")" "scripts/release.sh" "make -n release prints the script it would run"
+
+	after="$(tag_count)"
+	assert_equals "${before}" "${after}" "make -n release creates no tag"
+
+	# The rehearsal in the real tree. It must never create a tag, whatever else
+	# it decides.
+	(cd "${PROJECT_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make release-dry-run) >"${WORK}/out" 2>&1
+	dry_exit=$?
+	after_dry="$(tag_count)"
+	assert_equals "${before}" "${after_dry}" "make release-dry-run creates no tag"
+
+	# The rehearsal must not have pushed. A push would leave a remote tag, which
+	# is checked by asking the remote rather than the local repository.
+	remote_tags="$(git -C "${REPO_ROOT}" ls-remote --tags origin 'refs/tags/v*' 2>/dev/null | wc -l | tr -d ' ')"
+	assert_equals "0" "${remote_tags}" "the rehearsal pushed no tag to origin"
+
+	# While this change is uncommitted the gate must refuse, and the refusal must
+	# name the reason. A rehearsal that silently proceeded on a dirty tree would
+	# be rehearsing a release that cannot happen.
+	if [ "${dry_exit}" -ne 0 ]; then
+		assert_contains "$(cat "${WORK}/out")" "dirty" "a refused rehearsal names the dirty tree"
+	else
+		pass "the tree is clean, so the rehearsal reached its plan"
+	fi
+
+	check_rehearsal_plan_in_clean_repository
+}
+
+# check_rehearsal_plan_in_clean_repository proves the plan-printing path in a
+# clean repository, where the gate passes.
+#
+# The throwaway repository holds only VERSION and scripts/, because that is all
+# the rehearsal reads. It has no remote, so the remote-tag check finds nothing
+# and passes, which is the same answer a repository with no matching tag gives.
+check_rehearsal_plan_in_clean_repository() {
+	printf '\n[rehearsal plan in a clean repository]\n'
+
+	clean="${WORK}/clean-repo"
+	mkdir -p "${clean}/scripts"
+	cp "${PROJECT_ROOT}/VERSION" "${clean}/VERSION"
+	cp "${PROJECT_ROOT}"/scripts/*.sh "${clean}/scripts/"
+
+	git -C "${clean}" init -q
+	git -C "${clean}" config user.email "test@example.invalid"
+	git -C "${clean}" config user.name "version contract test"
+	git -C "${clean}" add VERSION scripts
+	git -C "${clean}" commit -q -m "test fixture"
+
+	clean_tags_before="$(git -C "${clean}" tag -l | wc -l | tr -d ' ')"
+
+	sh "${clean}/scripts/release.sh" --dry-run >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "the rehearsal succeeds in a clean repository"
+
+	output="$(cat "${WORK}/out")"
+	assert_contains "${output}" "rehearsal complete" "the rehearsal reports that it stopped"
+	assert_contains "${output}" "no tag was created" "the rehearsal states that no tag was created"
+	assert_contains "${output}" "would run: git tag -a v0.1.0" "the rehearsal prints the tag it would create"
+	assert_contains "${output}" "would run: git push origin v0.1.0" "the rehearsal prints the push it would make"
+	assert_contains "${output}" "_RELEASE_SCHEME=semver-release" "the rehearsal prints the private release channel"
+
+	clean_tags_after="$(git -C "${clean}" tag -l | wc -l | tr -d ' ')"
+	assert_equals "${clean_tags_before}" "${clean_tags_after}" "the rehearsal created no tag in the clean repository"
+
+	# The rehearsal must not have built anything either: a build would leave a
+	# binary and a stamp behind, which is the first irreversible-ish step.
+	if [ -e "${clean}/bin" ]; then
+		fail "the rehearsal builds nothing" "a bin/ folder appeared"
+	else
+		pass "the rehearsal builds nothing"
+	fi
+}
+
+# check_release_check_refuses_a_dirty_tree verifies the gate refuses to release
+# uncommitted work, because the tag would point at a commit without it.
+check_release_check_refuses_a_dirty_tree() {
+	printf '\n[release gate refuses a dirty tree]\n'
+
+	if [ -z "$(git -C "${REPO_ROOT}" status --porcelain)" ]; then
+		pass "the tree is clean, so the dirty-tree refusal is not exercised here"
+		return
+	fi
+
+	sh "${RELEASE_CHECK}" >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "the gate refuses a dirty tree"
+	assert_contains "$(cat "${WORK}/out")" "working tree is dirty" "the refusal names the dirty tree"
+}
+
+# check_release_check_refuses_a_bad_revision verifies the gate validates the
+# revision before reading anything else.
+check_release_check_refuses_a_bad_revision() {
+	printf '\n[release gate refuses a bad revision]\n'
+
+	sh "${RELEASE_CHECK}" 0 >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "the gate refuses revision 0"
+
+	sh "${RELEASE_CHECK}" abc >"${WORK}/out" 2>&1
+	assert_exit 1 "$?" "the gate refuses a non-numeric revision"
+}
+
+# check_override_lock verifies a caller cannot turn a development build into a
+# release by passing the public variables.
+check_override_lock() {
+	printf '\n[override lock]\n'
+
+	# The public names are locked with `override`, so a command-line assignment
+	# is ignored. The build must still produce the development version.
+	(cd "${PROJECT_ROOT}" && make build VERSION_SCHEME=semver-release EXPECTED_VERSION=0.1.0-1) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "a build with a release argument still succeeds"
+
+	scheme="$(sed -n 's/^scheme=//p' "${STAMP}")"
+	assert_equals "semver-dev" "${scheme}" "the stamp still records the development scheme"
+
+	version="$(sed -n 's/^version=//p' "${STAMP}")"
+	assert_equals "$(sh "${VERSION_SH}" dev)" "${version}" "the stamp still records the development version"
+	assert_not_matches '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$' "${version}" "the stamp is not a release string"
+}
+
+# check_clean_removes_the_stamp verifies a stale stamp cannot outlive its binary.
+check_clean_removes_the_stamp() {
+	printf '\n[clean removes the stamp]\n'
+
+	(cd "${PROJECT_ROOT}" && make clean) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "make clean succeeds"
+
+	if [ -e "${STAMP}" ]; then
+		fail "make clean removes the stamp" "the stamp survived"
+	else
+		pass "make clean removes the stamp"
+	fi
+	if [ -e "${BINARY}" ]; then
+		fail "make clean removes the binary" "the binary survived"
+	else
+		pass "make clean removes the binary"
+	fi
+
+	# A guard run against the cleaned tree must report "could not check" rather
+	# than passing, because there is nothing to check.
+	sh "${GUARD}" >"${WORK}/out" 2>&1
+	assert_exit 2 "$?" "the guard exits 2 after clean, not 0"
+
+	# Rebuild so the tree is left as it was found.
+	(cd "${PROJECT_ROOT}" && make build) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "the rebuild after clean succeeds"
+}
+
+main() {
+	printf 'version contract tests\n'
+	printf 'project: %s\n' "${PROJECT_ROOT}"
+	printf 'guard:   %s\n' "${GUARD}"
+
+	check_derivation
+	check_derivation_refuses_bad_input
+	check_stamp
+	check_guard_accepts_a_good_build
+	check_guard_refuses_a_wrong_version
+	check_guard_refuses_a_wrong_commit
+	check_guard_refuses_a_wrong_tree_state
+	check_guard_refuses_a_duplicate_field
+	check_guard_refuses_a_missing_stamp
+	check_guard_refuses_a_missing_binary
+	check_release_dry_run_is_safe
+	check_release_check_refuses_a_dirty_tree
+	check_release_check_refuses_a_bad_revision
+	check_override_lock
+	check_clean_removes_the_stamp
+
+	summary
+}
+
+main "$@"
