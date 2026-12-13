@@ -21,15 +21,26 @@ import (
 	"topsailai_scheduler/task"
 )
 
+// runFlags declares the run subcommand's flags.
+//
+// The declaration is separate from the command body so the version request can
+// read the same set when it decides whether an option consumes the next word.
+// A second, hand-written list of option names would drift the first time an
+// option is added.
+func runFlags() (*flag.FlagSet, *string) {
+	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	tasksRoot := flags.String("tasks-root", "", "tasks folder, overrides "+config.EnvTasksRoot)
+	return flags, tasksRoot
+}
+
 // runDaemon starts the scheduler and its control socket, then blocks until a
 // termination signal arrives.
 //
 // The daemon and the control server share one context, so a signal stops both:
 // the socket stops accepting requests and the scheduler drains its runs.
 func runDaemon(args []string) int {
-	flags := flag.NewFlagSet("run", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
-	tasksRoot := flags.String("tasks-root", "", "tasks folder, overrides "+config.EnvTasksRoot)
+	flags, tasksRoot := runFlags()
 	if _, err := parseFlags(flags, args); err != nil {
 		return exitUsage
 	}

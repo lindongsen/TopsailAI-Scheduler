@@ -74,6 +74,46 @@ override EXPECTED_VERSION := $(shell sh $(PROJECT_HOME)/$(VERSION_SH) dev 2>/dev
 # development build is worse than no tag at all.
 RELEASE_VERSION = $(shell sh $(PROJECT_HOME)/$(VERSION_SH) release $(REVISION) 2>/dev/null)
 
+# The build metadata the binary reports from `-v` / `--version`.
+#
+# These are locked with `override` for the same reason as VERSION_SCHEME and
+# EXPECTED_VERSION: the answer must describe the bytes that were built, not what
+# the caller asked for. `make build BINARY_VERSION=9.9.9` must not produce a
+# binary claiming a version that is not in VERSION.
+#
+# BINARY_VERSION is the BASE product version, never the development or release
+# string. The contract is explicit: `version` is the base product version, never
+# the packaging revision, and a development package versioned
+# 0.x.y-0.dev<time>.<commit> contains a binary that reports 0.x.y. Injecting
+# `dev` or `release` here would make the binary claim a version that was never
+# released, which is the defect the contract exists to prevent.
+override BINARY_VERSION := $(shell sh $(PROJECT_HOME)/$(VERSION_SH) base 2>/dev/null)
+override BINARY_COMMIT := $(shell sh $(PROJECT_HOME)/$(VERSION_SH) commit 2>/dev/null)
+override BINARY_TREE_STATE := $(shell sh $(PROJECT_HOME)/$(VERSION_SH) tree-state 2>/dev/null)
+# The build time is the one value that is not derived from the commit: it
+# describes this build, and two builds of one commit legitimately differ. It is
+# UTC with the Z offset so it compares across machines and time zones.
+override BINARY_BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+# The toolchain is read from the compiler that is about to run, not from a
+# constant, so a build with a different toolchain reports the difference instead
+# of hiding it. Measured 2026-12-12: one commit produced a package whose binary
+# reported go1.25.14 and an image whose binary reported go1.25.12.
+override BINARY_TOOLCHAIN := $(shell $(GO) env GOVERSION 2>/dev/null)
+
+# LDFLAGS_X is the -X list. It is built as one variable so the recipe stays one
+# line and a reader can see every injected field in one place.
+#
+# The values carry no quotes of their own. The recipe wraps the whole list in
+# double quotes, so a single quote here would become part of the value: measured
+# 2026-12-13, `-X main.version='0.1.0'` inside a double-quoted list made the
+# binary report `'0.1.0'` with the quotes. None of these values contains a space,
+# so the outer double quotes are enough to keep the list one argument.
+LDFLAGS_X = -X main.version=$(BINARY_VERSION) \
+	-X main.commit=$(BINARY_COMMIT) \
+	-X main.treeState=$(BINARY_TREE_STATE) \
+	-X main.buildDate=$(BINARY_BUILD_DATE) \
+	-X main.toolchain=$(BINARY_TOOLCHAIN)
+
 # The release target's own channel into the build recipe. These are private:
 # they are not a public interface, they are not documented as one, and a
 # development build ignores them. The release script sets them on the make
@@ -100,9 +140,15 @@ all: check
 # The verification is part of the build rather than a separate step because a
 # binary without a matching stamp is an artifact nobody can identify, and the
 # moment to notice that is while the build is still in hand.
+#
+# The -ldflags injection is what makes `-v` / `--version` answer with the build
+# identity instead of the contract's absent values. It is part of the same
+# recipe as the stamp because the two describe one build: a binary injected from
+# one tree and a stamp written from another would disagree, and the guard would
+# be the only thing that noticed.
 build:
 	@mkdir -p bin
-	cd src && $(GO) build -o ../$(BIN) ./main
+	cd src && $(GO) build -ldflags "$(LDFLAGS_X)" -o ../$(BIN) ./main
 	@sh $(VERSION_SH) stamp $(STAMP) $(_EFFECTIVE_SCHEME) "$(_EFFECTIVE_EXPECTED)" >/dev/null
 	@sh $(VERIFY_VERSION_SH)
 

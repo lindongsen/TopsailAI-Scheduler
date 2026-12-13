@@ -49,6 +49,20 @@ type checkReport struct {
 	Invalid int `json:"invalid"`
 }
 
+// checkFlags declares the check subcommand's flags.
+//
+// The declaration is separate from the command body so the version request can
+// read the same set when it decides whether an option consumes the next word.
+// A second, hand-written list of option names would drift the first time an
+// option is added.
+func checkFlags() (*flag.FlagSet, *string, *bool) {
+	flags := flag.NewFlagSet("check", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	tasksRoot := flags.String("tasks-root", "", "tasks folder, overrides "+config.EnvTasksRoot)
+	asJSON := flags.Bool("json", false, "print the result as JSON")
+	return flags, tasksRoot, asJSON
+}
+
 // runCheck validates the task tree, or one task, without contacting a daemon.
 //
 // The command exists because the only other way to learn that a task file is
@@ -61,10 +75,7 @@ type checkReport struct {
 // path to the YAML file; both name the same task, and accepting only one of them
 // would make the command awkward to use from an editor and from a script.
 func runCheck(args []string) int {
-	flags := flag.NewFlagSet("check", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
-	tasksRoot := flags.String("tasks-root", "", "tasks folder, overrides "+config.EnvTasksRoot)
-	asJSON := flags.Bool("json", false, "print the result as JSON")
+	flags, tasksRoot, asJSON := checkFlags()
 	positional, err := parseFlags(flags, args)
 	if err != nil {
 		return exitUsage

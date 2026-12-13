@@ -46,6 +46,12 @@ Usage:
                                 start one run of a task now
   scheduler stop <task> [--force] [--json]
                                 stop a running task
+  scheduler -v | --version [--json]
+                                print the build identity and exit
+
+A version request is answered before configuration is read, so it works on a
+machine where nothing is configured yet. It is recognised anywhere on the
+command line, including after a subcommand, as in "scheduler status -v".
 
 A task is three files sharing one stem inside the tasks folder:
 
@@ -85,6 +91,17 @@ func main() {
 // It is separate from main so the dispatch is testable without exiting the
 // process.
 func run(args []string) int {
+	// A version request is answered before anything else, including the empty
+	// command line and configuration loading. The contract requires it: a binary
+	// with no configuration must still report its version, and a version query
+	// must never become a configuration error. Answering it after the switch
+	// below would make `--version` an unknown command and `status -v` a status
+	// query, because Go's flag package stops parsing at the first positional
+	// argument.
+	if requested, asJSON := versionRequest(args); requested {
+		return printVersion(asJSON)
+	}
+
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return exitUsage

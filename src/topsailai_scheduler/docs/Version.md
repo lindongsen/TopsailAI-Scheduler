@@ -165,6 +165,109 @@ or the tag already exists locally or on the remote.
 The tag is annotated, named `v<VERSION>` with no revision, and the release
 verifies that the remote tag peels to `HEAD` before reporting success.
 
+## Version output
+
+The binary answers `-v` and `--version` with the same shape, and `--json` selects
+a machine-readable form. The answer is produced before configuration is read, so
+a version query can never become a configuration error, and it is written to
+stdout only with exit code `0`.
+
+```text
+topsailai_scheduler 0.1.0
+  commit:    aec9820dee714d92fed673626c5b2e4738d0a497
+  treeState: dirty
+  buildDate: 2026-12-13T17:46:11Z
+  toolchain: go1.25.14 linux/amd64
+  compiler:  gc
+```
+
+The first line carries the component and the version, because the two common
+machine uses are `head -1` and `awk 'NR==1{print $2}'`. A layout that put the
+version last would force every caller into `tail -1` or a grep, which breaks when
+the detail lines change. Labels are padded to the longest one so every value
+starts in the same column.
+
+`--json` emits one object on one line, with the keys in a fixed order:
+
+```json
+{"component":"topsailai_scheduler","version":"0.1.0","commit":"aec9820dee714d92fed673626c5b2e4738d0a497","treeState":"dirty","buildDate":"2026-12-13T17:46:11Z","toolchain":"go1.25.14","compiler":"gc","os":"linux","arch":"amd64"}
+```
+
+The order is fixed by declaring a struct rather than a map, because the JSON
+layout is the stable contract scripts parse and a map would emit the keys in an
+arbitrary order. `os` and `arch` are separate keys, so the text layout's
+`linux/amd64` suffix on the toolchain line is the only place the platform is
+joined.
+
+### What is injected, and what is not
+
+`make build` injects five fields with `-ldflags -X`. The rest are read from the
+running process.
+
+| Field | Source | Absent value |
+|---|---|---|
+| `version` | `VERSION` at the repository root, via `version.sh base` | `0.0.0-unpackaged` |
+| `commit` | full `HEAD` commit | `unknown` |
+| `treeState` | `clean` or `dirty` | `unknown` |
+| `buildDate` | build time, RFC3339 UTC | `unknown` |
+| `toolchain` | `go env GOVERSION` of the compiler that ran | `unknown` |
+| `compiler`, `os`, `arch` | the Go runtime | never absent |
+
+`version` is the **base** product version, never the development or release
+string. A development package versioned `0.x.y-0.dev<time>.<commit>` contains a
+binary that reports `0.x.y`, and a release package versioned `0.x.y-<REVISION>`
+contains the same. The packaging revision describes a package, not the product,
+and a binary claiming a version that was never released is worse than one that
+says it is a development build.
+
+The absent values are deliberate, not empty strings: a local `go build` must not
+be mistakable for a shipped release, and a consumer must be able to tell "not
+injected" from "injected but blank". Measured 2026-12-13: a plain `go build`
+without `-ldflags` reports `0.0.0-unpackaged` and `unknown` for the four build
+fields.
+
+The five injected values are locked with `override` for the same reason as
+`VERSION_SCHEME`: `make build BINARY_VERSION=9.9.9` must not produce a binary
+claiming a version that is not in `VERSION`. The answer must describe the bytes
+that were built, not what the caller asked for.
+
+The values carry no quotes of their own. The recipe wraps the whole `-X` list in
+double quotes, so a single quote inside a value would become part of it: measured
+2026-12-13, `-X main.version='0.1.0'` inside a double-quoted list made the binary
+report `'0.1.0'` with the quotes. No injected value contains a space, so the outer
+double quotes are enough to keep the list one argument.
+
+### Recognising the request
+
+The raw arguments are scanned rather than a parsed flag set, because Go's `flag`
+package stops parsing at the first positional argument: `status -v` would never
+reach a flag set declared for the version. Scanning also lets the answer be
+produced before configuration is loaded.
+
+| Command line | Answer |
+|---|---|
+| `--version`, `-v` | the version block |
+| `--version --json` | the JSON object |
+| `--version --json=false` | the version block |
+| `status -v`, `check some/task -v` | the version block |
+| `check --tasks-root -v` | the check report; `-v` names a folder |
+| `check -- -v` | the check report; everything after `--` is positional |
+
+An option that takes a separate value consumes the next word, so `-v` used as
+another option's value is not a version request. The set of such options is
+derived from the same flag declarations the subcommands use, so a new option is
+covered without a second list that would drift.
+
+### The guard does not read this output
+
+`scripts/verify-version.sh` compares the stamp against `version.sh` and against
+the Go toolchain metadata in the binary. It never reads the binary's `--version`
+output, so it cannot detect a wrong injected version: measured 2026-12-13,
+injecting the development string instead of the base version left `make build`
+exiting `0` while the binary reported `0.1.0-0.dev20261214012503.aec9820`. The
+version suite catches that case, and the gap in the guard is recorded as an issue
+rather than papered over.
+
 ## Rehearsal and its limits
 
 `make -n release` and `make release-dry-run` are the rehearsals. They prove the
@@ -189,5 +292,6 @@ guard proves nothing about the real one.
 Both suites are safe at any time. They never create a tag, never push, never run
 `make release`, and never restart a service.
 
-Measured 2026-12-12: `run.sh` 70 passed, 0 failed; `negative.sh` 10 passed, 0
-failed.
+Measured 2026-12-13: `run.sh` 123 passed, 0 failed; `negative.sh` 10 passed, 0
+failed. `make test-deploy` runs `tests/deploy/run.sh`, which renders units into
+`.tmp` and asserts the resolved paths; measured the same day, 22 passed, 0 failed.

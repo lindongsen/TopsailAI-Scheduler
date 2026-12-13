@@ -568,7 +568,13 @@ check_root_makefile_forwards() {
 	# inherits -n through MAKEFLAGS, so the recipe is printed and not run.
 	(cd "${REPO_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make -n build) >"${WORK}/out" 2>&1
 	assert_exit 0 "$?" "make -n build at the root exits 0"
-	assert_contains "$(cat "${WORK}/out")" "go build -o ../bin/topsailai_scheduler ./main" "the root forwards the build recipe"
+	assert_contains "$(cat "${WORK}/out")" "go build -ldflags" "the root forwards the build recipe"
+	assert_contains "$(cat "${WORK}/out")" "-o ../bin/topsailai_scheduler ./main" "the forwarded recipe names the output and the entry point"
+	# The injection must survive the forward. A root Makefile that forwarded the
+	# build without the -ldflags list would produce a binary reporting
+	# 0.0.0-unpackaged, and the version output would silently regress while every
+	# other check still passed.
+	assert_contains "$(cat "${WORK}/out")" "-X main.version=0.1.0" "the forwarded recipe injects the base version"
 
 	# A dry run must not build. The stamp's mtime is the witness: a real build
 	# rewrites it, a dry run leaves it alone.
@@ -596,6 +602,85 @@ check_root_makefile_forwards() {
 	assert_equals "${before_tags}" "$(tag_count)" "make -n release at the root creates no tag"
 }
 
+# check_version_output verifies the binary answers -v and --version with the
+# shape the contract requires.
+#
+# Every assertion runs the real binary. A grep of version.go would prove the
+# text exists, not that the dispatch reaches it, and the two diverge exactly when
+# the dispatch is placed after the subcommand switch.
+check_version_output() {
+	printf '\n[version output]\n'
+
+	if [ ! -x "${BINARY}" ]; then
+		fail "the binary exists for the version-output checks" "run make build first"
+		return
+	fi
+
+	# The first line carries the component name and the version, because the two
+	# most common machine uses are head -1 and awk 'NR==1{print $2}'.
+	first_line="$("${BINARY}" --version | head -1)"
+	assert_equals "topsailai_scheduler 0.1.0" "${first_line}" "the first line is the component and the base version"
+	assert_equals "0.1.0" "$("${BINARY}" --version | awk 'NR==1{print $2}')" "the second field of the first line is the version"
+
+	# -v and --version must answer identically, so one inspection script parses
+	# every spelling.
+	assert_equals "$("${BINARY}" --version)" "$("${BINARY}" -v)" "-v and --version answer identically"
+
+	# The version is the BASE product version, never the development or release
+	# string. A binary claiming 0.1.0-0.dev... would be claiming a version that
+	# was never released.
+	version_field="$("${BINARY}" --version --json | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+	assert_equals "0.1.0" "${version_field}" "the reported version is the base version, not a development string"
+	assert_not_matches '^[0-9]+\.[0-9]+\.[0-9]+-' "${version_field}" "the reported version carries no revision or dev suffix"
+
+	# Every key the contract names must be present and the object must parse.
+	json="$("${BINARY}" --version --json)"
+	for key in component version commit treeState buildDate toolchain compiler os arch; do
+		assert_contains "${json}" "\"${key}\":" "the JSON answer carries the ${key} key"
+	done
+	assert_equals "1" "$(printf '%s\n' "${json}" | wc -l | tr -d ' ')" "the JSON answer is one line"
+
+	# The commit must be the full 40-character hash, so `git cat-file -t` accepts
+	# it without string surgery.
+	commit_field="$("${BINARY}" --version --json | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')"
+	assert_matches '^[0-9a-f]{40}$' "${commit_field}" "the reported commit is a full 40-character hash"
+
+	# The toolchain never repeats the platform in JSON; os and arch are separate
+	# keys, so the platform belongs only in the human-readable line.
+	toolchain_field="$("${BINARY}" --version --json | sed -n 's/.*"toolchain":"\([^"]*\)".*/\1/p')"
+	assert_not_matches ' ' "${toolchain_field}" "the JSON toolchain carries no platform"
+	assert_contains "$("${BINARY}" --version)" "linux/amd64" "the human-readable toolchain line carries the platform"
+
+	# Output discipline: stdout only, exit 0, not one byte on stderr, no colour.
+	assert_equals "0" "$("${BINARY}" --version 2>&1 >/dev/null | wc -c | tr -d ' ')" "nothing reaches stderr"
+	"${BINARY}" --version >/dev/null 2>&1
+	assert_exit 0 "$?" "the version query exits 0"
+	assert_not_matches $'\033' "$("${BINARY}" --version)" "the answer carries no escape sequence"
+
+	# Rule 2: the request survives a positional argument. Go's flag package stops
+	# parsing at the first positional argument, so a flag-set-based dispatch would
+	# answer a status query here instead.
+	assert_equals "${first_line}" "$("${BINARY}" status -v | head -1)" "the request survives a positional argument"
+	assert_equals "${first_line}" "$("${BINARY}" check some/task -v | head -1)" "the request survives a positional argument after check"
+
+	# Rule 3: a -v used as another option's value is not a version request.
+	# --tasks-root -v names a folder, so the answer must be a check report.
+	value_output="$("${BINARY}" check --tasks-root -v 2>&1)"
+	assert_not_matches '^topsailai_scheduler ' "${value_output}" "a -v used as an option value is not a version request"
+	assert_contains "${value_output}" "tasks root:" "the option value is read as the tasks folder"
+
+	# Rule 4: the -- terminator and an explicit --json=false.
+	assert_not_matches '^topsailai_scheduler ' "$("${BINARY}" check -- -v 2>&1)" "a -v after -- is positional, not a version request"
+	assert_equals "${first_line}" "$("${BINARY}" --version --json=false | head -1)" "--json=false keeps the human-readable layout"
+
+	# An uninjected build must not claim a release. This is the check that proves
+	# the absent values are deliberate rather than empty strings.
+	uninjected="${WORK}/uninjected"
+	(cd "${PROJECT_ROOT}/src" && go build -o "${uninjected}" ./main) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "an uninjected build compiles"
+	assert_equals "topsailai_scheduler 0.0.0-unpackaged" "$("${uninjected}" --version | head -1)" "an uninjected build reports the absent version"
+	assert_equals "unknown" "$("${uninjected}" --version | sed -n 's/^  commit: *//p')" "an uninjected build reports an unknown commit"
+}
 
 main() {
 	printf 'version contract tests\n'
@@ -619,6 +704,7 @@ main() {
 	check_override_lock
 	check_clean_removes_the_stamp
 	check_version_layout
+	check_version_output
 	check_root_makefile_forwards
 
 	summary

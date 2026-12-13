@@ -29,11 +29,17 @@ func newClient() (*control.Client, error) {
 	return control.NewClient(socketPath), nil
 }
 
-// runStatus reports the state of every task.
-func runStatus(args []string) int {
+// statusFlags declares the status subcommand's flags.
+func statusFlags() (*flag.FlagSet, *bool) {
 	flags := flag.NewFlagSet("status", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	asJSON := flags.Bool("json", false, "print the raw JSON snapshot")
+	return flags, asJSON
+}
+
+// runStatus reports the state of every task.
+func runStatus(args []string) int {
+	flags, asJSON := statusFlags()
 	if _, err := parseFlags(flags, args); err != nil {
 		return exitUsage
 	}
@@ -57,12 +63,18 @@ func runStatus(args []string) int {
 	return exitOK
 }
 
-// runLaunch starts one run of a task now.
-func runLaunch(args []string) int {
+// launchFlags declares the launch subcommand's flags.
+func launchFlags() (*flag.FlagSet, *bool, *bool) {
 	flags := flag.NewFlagSet("launch", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	wait := flags.Bool("wait", false, "wait for the run to finish")
 	asJSON := flags.Bool("json", false, "print the raw JSON result")
+	return flags, wait, asJSON
+}
+
+// runLaunch starts one run of a task now.
+func runLaunch(args []string) int {
+	flags, wait, asJSON := launchFlags()
 	if _, err := parseFlags(flags, args); err != nil {
 		return exitUsage
 	}
@@ -102,12 +114,18 @@ func runLaunch(args []string) int {
 	return exitOK
 }
 
-// runStop stops a running task.
-func runStop(args []string) int {
+// stopFlags declares the stop subcommand's flags.
+func stopFlags() (*flag.FlagSet, *bool, *bool) {
 	flags := flag.NewFlagSet("stop", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	force := flags.Bool("force", false, "ask the provider for an immediate stop")
 	asJSON := flags.Bool("json", false, "print the raw JSON result")
+	return flags, force, asJSON
+}
+
+// runStop stops a running task.
+func runStop(args []string) int {
+	flags, force, asJSON := stopFlags()
 	if _, err := parseFlags(flags, args); err != nil {
 		return exitUsage
 	}
