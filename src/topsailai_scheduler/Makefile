@@ -18,10 +18,13 @@
 #   explicit command, because one entry point is the only way two people cannot
 #   release one version with different revisions.
 #
-# The scheduler ships no deb and no image: it deploys as a systemd unit whose
-# ExecStart is bin/topsailai_scheduler. The artifact that states what a build is
-# is therefore the build stamp beside the binary, bin/topsailai_scheduler.version,
-# which is the analogue of a deb's Version field.
+# The scheduler ships no deb and no image: it deploys as a systemd unit. The
+# unit's ExecStart is the installed binary in the product's executable directory,
+# not the build output in bin/, because a binary inside a git checkout is deleted
+# by `make clean` and then the unit cannot start. `make install` copies the build
+# output there. The artifact that states what a build is remains the build stamp
+# beside the binary, bin/topsailai_scheduler.version, which is the analogue of a
+# deb's Version field.
 
 # GO is overridable so a specific toolchain can be selected without editing.
 GO ?= go
@@ -85,6 +88,7 @@ _EFFECTIVE_SCHEME = $(if $(_RELEASE_SCHEME),$(_RELEASE_SCHEME),$(VERSION_SCHEME)
 _EFFECTIVE_EXPECTED = $(if $(_RELEASE_EXPECTED),$(_RELEASE_EXPECTED),$(EXPECTED_VERSION))
 
 .PHONY: all build test cover vet fmt check clean run restart service \
+	install uninstall install-dry-run \
 	version verify-version release-check release release-dry-run \
 	test-version test-version-negative
 
@@ -145,12 +149,37 @@ test-version-negative:
 run: build
 	./$(BIN) run
 
-# restart rebuilds and restarts the systemd service.
+# install copies the build output into the product's executable directory, copies
+# the provider beside the scheduler's own files, renders the unit and installs it.
+#
+# It is a separate target from build because installing is a host change and
+# building is not: a CI job runs `make build`, an operator runs `make install`.
+#
+# The recipe contains no `$(MAKE)`, so `make -n install` is a real dry run. Use
+# `make install-dry-run` for the script's own rehearsal, which prints every action
+# including the ones the recipe cannot show.
+install: build
+	@sh deploy/install.sh
+
+# install-dry-run rehearses the install without changing anything. It proves the
+# render succeeds, the ReadWritePaths targets exist and the commands are what you
+# expect; it proves nothing about whether the service starts.
+install-dry-run:
+	@sh deploy/install.sh --dry-run
+
+# uninstall stops and disables the unit and removes the installed binary. The
+# scheduler's own folder is kept, because it holds the task tree and the state.
+uninstall:
+	@sh deploy/uninstall.sh
+
+# restart rebuilds, reinstalls and restarts the systemd service.
 #
 # A rebuild alone does not change the running process: the old binary keeps its
-# inode until the process exits, so the service would keep executing the
-# previous build. Restarting is what makes the new binary take effect.
-restart: build
+# inode until the process exits, so the service would keep executing the previous
+# build. Reinstalling is also required, because the unit's ExecStart is the
+# installed copy rather than the build output: without the copy the restart would
+# start the previous installed binary. Restarting is what makes it take effect.
+restart: install
 	systemctl restart topsailai_scheduler
 
 # service reports the systemd unit state.

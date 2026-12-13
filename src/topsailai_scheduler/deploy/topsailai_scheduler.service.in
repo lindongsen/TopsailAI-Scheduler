@@ -17,7 +17,10 @@ WorkingDirectory=@SCHEDULER_HOME@
 
 # The provider drives the topsailai CLI by name, so the CLI directory must be
 # on PATH. The systemd default PATH does not contain it.
-Environment=PATH=@TOPSAILAI_CLI_DIR@:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+# /opt/go/bin and /opt/gopath/bin are appended so a task agent launched by this
+# service can run `go` without an absolute path. /etc/environment does NOT help:
+# systemd never reads it, and this explicit Environment=PATH overrides it anyway.
+Environment=PATH=@TOPSAILAI_CLI_DIR@:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:/opt/go/bin:/opt/gopath/bin
 
 # Tasks live outside the code tree on purpose, so the default relative "tasks"
 # would point at the wrong folder.
@@ -53,9 +56,15 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent-bus-socket
 # without touching source code.
 Environment=TOPSAILAI_CMD_ENV_KEYS=DBUS_SESSION_BUS_ADDRESS
 
-# ExecStart points at the Makefile build output in bin/, so a rebuild is picked
-# up by restarting the service rather than by editing this unit.
-ExecStart=@SCHEDULER_HOME@/bin/topsailai_scheduler run
+# ExecStart names the installed binary, not the build output. The product's
+# executable directory is @TOPSAILAI_BIN_DIR@, which is where an operator-installed
+# executable lives and which sits outside every git checkout. Pointing at the
+# build output instead put a package-owned binary inside a working tree, where
+# `make clean` deleted it and left the unit unable to start: measured 2026-12-13,
+# the running process held a deleted inode and `systemd-analyze verify` reported
+# "Command ... is not executable". `make install` copies the build output here,
+# so a rebuild still takes effect by restarting the service.
+ExecStart=@TOPSAILAI_BIN_DIR@/topsailai_scheduler run
 
 Restart=always
 RestartSec=2
@@ -95,5 +104,23 @@ ProtectHome=false
 # the rest of the skill tree stay read-only, so the task cannot rewrite the
 # instructions it is following. The path is written in resolved form because the
 # skill directory may be reached through a symlink chain.
-ReadWritePaths=@SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ @SCHEDULER_WORK_REPO@/.git @SCHEDULER_WORK_REPO@/.gitignore @SCHEDULER_REFLECTION_DIR@
+#
+# The socket folder is a separate grant from the state folder, and it is the one
+# that matters: the product anchors the control socket to the home directory
+# ($HOME/.topsailai/scheduler.sock), not to the install root, so a unit that
+# granted only an install-root state folder would leave the real socket path
+# read-only and the daemon would fail to bind under ProtectSystem=strict.
+#
+# The run root is the parent of the tasks folder. A task's own YAML may name a
+# workspace anywhere, so the unit grants the folder that holds both the task
+# files and their run workspaces rather than guessing one workspace path.
+ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ @SCHEDULER_WORK_REPO@/.git @SCHEDULER_WORK_REPO@/.gitignore @SCHEDULER_REFLECTION_DIR@
 LimitNOFILE=65536
+
+# [Install] is what makes `systemctl enable` possible. Without it the unit can be
+# started but never enabled, and `systemctl enable` fails with "no installation
+# config". The deployed unit on this host already carried this section because it
+# was edited by hand after rendering; keeping it in the template means a rendered
+# unit is installable without a manual edit.
+[Install]
+WantedBy=multi-user.target

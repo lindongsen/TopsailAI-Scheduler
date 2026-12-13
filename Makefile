@@ -52,6 +52,12 @@ Makefile: ;
 # goal's name exists, so `make build` cannot be skipped because a stray `build`
 # file is present. Without it a catch-all rule is silently a no-op in exactly
 # that case.
+#
+# WARNING: this line contains `$(MAKE)`, so `make -n <goal>` at the repository
+# root really runs the goal. That is harmless for a read-only goal and dangerous
+# for one that changes the host: `make -n install` here would install the unit.
+# Rehearse an install from the project folder instead, where the recipe has no
+# `$(MAKE)`, or run `make install-dry-run`, which is the script's own rehearsal.
 %: force
 	@$(MAKE) -C $(PROJECT_DIR) $@
 

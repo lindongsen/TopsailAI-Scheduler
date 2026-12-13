@@ -17,39 +17,115 @@ The template holds `@PLACEHOLDER@` tokens instead of paths. A path that is
 correct on one host is wrong on every other host, and a unit that starts with the
 wrong tasks folder or the wrong provider path runs the wrong work while reporting
 nothing unusual. `deploy/render-unit.sh` substitutes the tokens from the
-environment and refuses to emit a unit when any value is missing or is not an
-absolute path.
+environment and refuses to emit a unit when a value is not an absolute path.
+
+## Install layout
+
+The scheduler follows the product's install layout: one executable directory and
+one folder per component, both under the product's install root.
+
+| What | Where | Why there |
+|---|---|---|
+| Binary | `{TOPSAILAI_HOME}/bin/topsailai_scheduler` | The product keeps every executable in one directory, and it sits outside every git checkout, so `make clean` cannot delete the unit's `ExecStart` target. |
+| Provider | `{SCHEDULER_HOME}/providers/scheduler-provider-topsailai/bin/` | The unit names it by absolute path and `run` exits without it. It belongs to the scheduler, so it lives in the scheduler's folder. |
+| Unit | `/etc/systemd/system/topsailai_scheduler.service` | systemd's own directory. |
+| Tasks | `{SCHEDULER_HOME}/tasks` | Operator content, outside the code tree. |
+| State | `{SCHEDULER_HOME}/state` | Holds the control socket, so it must be writable under `ProtectSystem=strict`. |
+| Skills | none | The scheduler ships no skill. Nothing is installed under the skills directory. |
+
+`TOPSAILAI_HOME` defaults to `/topsailai`, so the defaults are
+`/topsailai/bin/topsailai_scheduler` and `/topsailai/scheduler`.
+
+### Why the unit does not export `TOPSAILAI_HOME`
+
+`TOPSAILAI_HOME` is the product's install root, and it is also the **runtime**
+home the product resolves for session artifacts, with the order: an explicit
+`TOPSAILAI_HOME`, then `$HOME/.topsailai`, then `/topsailai`. On a host where it
+is unset and `HOME` is `/root`, it resolves to `/root/.topsailai`.
+
+The scheduler provider looks for per-session artifacts under
+`{TOPSAILAI_HOME}/workspace/task`, and it uses them to resolve the agent pid and
+to report whether a run is still alive. Measured 2026-12-13 on this host: that
+folder held 3887 files while `/topsailai/workspace/task` held 0. Exporting
+`TOPSAILAI_HOME=/topsailai` into the unit would therefore move the provider's
+artifact lookup to an empty folder and break run supervision, while changing
+nothing about where the scheduler's own files live.
+
+So the name is used at install time and the unit leaves the runtime resolution
+alone. Do not add `Environment=TOPSAILAI_HOME` to the unit to "make it
+consistent": that is the change that breaks run supervision.
 
 ## Install
 
-Render the unit, review it, then install it:
-
 ```bash
-SCHEDULER_HOME=/srv/scheduler \
-SCHEDULER_TASKS_ROOT=/srv/scheduler/tasks \
-SCHEDULER_STATE_DIR=/var/lib/scheduler \
-SCHEDULER_WORK_REPO=/srv/work \
-SCHEDULER_REFLECTION_DIR=/srv/skills/ai-reflection \
-TOPSAILAI_CLI_DIR=/srv/bin \
-sh deploy/render-unit.sh > /tmp/topsailai_scheduler.service
-
-sudo cp /tmp/topsailai_scheduler.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now topsailai_scheduler
+make build          # produce bin/topsailai_scheduler
+make install        # copy it, copy the provider, render and install the unit
 ```
 
-Every variable is required. The script exits non-zero and writes nothing to
-stdout when one is unset, so a half-rendered unit can never be installed by
-accident.
+`make install` runs `deploy/install.sh`, which:
 
-| Variable | Meaning |
-|---|---|
-| `SCHEDULER_HOME` | Where this project is checked out and built; the unit's working directory and the base of the provider and binary paths. |
-| `SCHEDULER_TASKS_ROOT` | The task tree, which lives outside the code tree. |
-| `SCHEDULER_STATE_DIR` | The folder holding the control socket, so the daemon may write it under `ProtectSystem=strict`. |
-| `SCHEDULER_WORK_REPO` | The repository the daily task commits into; its `.git` and `.gitignore` are granted write access. |
-| `SCHEDULER_REFLECTION_DIR` | The skill folder the daily task maintains. |
-| `TOPSAILAI_CLI_DIR` | The folder holding the `topsailai` CLI the provider invokes by name. |
+1. refuses to run when the build output or the provider is missing;
+2. renders the unit into a temporary file, so a bad value fails before any
+   directory is created;
+3. creates the directories the script itself owns: the executable directory, the
+   scheduler folder, and the state and tasks folders under it;
+4. checks that every remaining `ReadWritePaths` target exists, because systemd
+   refuses to bind-mount a missing path and the failure otherwise appears only at
+   start. The paths created in step 3 are skipped, since they exist by
+   construction; what this step catches is the work repository's `.git` and
+   `.gitignore` and the reflection folder, which the script does not own;
+5. copies the binary and the provider;
+6. installs the unit, runs `daemon-reload`, enables and restarts it.
+
+Options:
+
+```bash
+sh deploy/install.sh --dry-run          # print every action, change nothing
+sh deploy/install.sh --prefix /opt/x    # install under a different root
+sh deploy/install.sh --no-start         # install and enable, do not start
+```
+
+Every unit value can be overridden through the environment, so a host whose work
+repository or reflection folder lives elsewhere needs no source edit:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TOPSAILAI_HOME` | `/topsailai` | Install root. Everything else derives from it. |
+| `TOPSAILAI_BIN_DIR` | `$TOPSAILAI_HOME/bin` | Executable directory; also the unit's `PATH` entry. |
+| `SCHEDULER_HOME` | `$TOPSAILAI_HOME/scheduler` | The scheduler's own folder. |
+| `SCHEDULER_TASKS_ROOT` | `$SCHEDULER_HOME/tasks` | The task tree. |
+| `SCHEDULER_STATE_DIR` | `$SCHEDULER_HOME/state` | Holds the control socket. |
+| `SCHEDULER_WORK_REPO` | `$TOPSAILAI_HOME/workspace` | The repository the daily task commits into; its `.git` and `.gitignore` are granted write access. |
+| `SCHEDULER_REFLECTION_DIR` | `$SCHEDULER_HOME/skills/ai-reflection` | The skill folder the daily task maintains. |
+| `TOPSAILAI_CLI_DIR` | `$TOPSAILAI_BIN_DIR` | The folder holding the `topsailai` CLI the provider invokes by name. |
+
+An explicit value always wins, so a caller that passes all six variables keeps
+working unchanged.
+
+On this host the two defaults that do not exist are the work repository and the
+reflection folder, so a real install passes them explicitly:
+
+```bash
+SCHEDULER_WORK_REPO=/work \
+SCHEDULER_REFLECTION_DIR=/work/skills/software-development/ai-self-improvement-for-coding/ai-reflection \
+    make install
+```
+
+`/topsailai/workspace` exists but carries no `.git`, and
+`/topsailai/scheduler/skills/ai-reflection` does not exist at all, so the default
+install is refused at step 4 with the missing path named. That refusal is the
+check working, not a defect.
+
+## Uninstall
+
+```bash
+make uninstall                       # stop, disable, remove the unit and the binary
+sh deploy/uninstall.sh --dry-run     # print every action, change nothing
+sh deploy/uninstall.sh --purge       # also remove the scheduler folder
+```
+
+The scheduler folder is kept by default because it holds the task tree and the
+state. `--purge` removes it and prints what it will delete first.
 
 ## Update
 
@@ -57,10 +133,11 @@ accident.
 make restart
 ```
 
-`make restart` rebuilds the binary and restarts the unit. The restart is not
-optional: a running process keeps the inode of the binary it was started from,
-so `make build` alone leaves the service executing the previous build. The
-process would only pick up the new binary after it happened to exit.
+`make restart` builds, reinstalls and restarts. Both steps are required: a running
+process keeps the inode of the binary it was started from, so a build alone leaves
+the service executing the previous build, and the unit's `ExecStart` is the
+installed copy rather than the build output, so a restart without the copy would
+start the previous installed binary.
 
 ## Operate
 
@@ -74,14 +151,15 @@ systemctl stop topsailai_scheduler    # drain runs, then stop
 
 | Setting | Reason |
 |---|---|
-| `WorkingDirectory` | The scheduler resolves relative defaults against the current directory, most importantly the control socket. Pinning it makes the socket path stable. |
-| `SCHEDULER_CONTROL_SOCKET` | Absolute, so the single-instance guard cannot be defeated by starting the daemon from another directory. |
+| `WorkingDirectory` | The scheduler resolves relative defaults against the current directory. Pinning it makes those paths stable. |
+| `SCHEDULER_CONTROL_SOCKET` | Not set. Its default is absolute, so the single-instance guard cannot be defeated by starting the daemon from another directory. |
 | `SCHEDULER_TASKS_ROOT` | Tasks live outside the code tree; the default relative `tasks` would point at the wrong folder. |
 | `SCHEDULER_DEFAULT_PROVIDER_PATH` | Has no default; `run` exits without it. |
 | `PATH` | The provider invokes the `topsailai` CLI by name, and the systemd default `PATH` does not contain it. |
 | `SCHEDULER_LOG_OUTPUT=stdout` | Lets journald own capture and rotation instead of running a second rotation scheme. |
 | `TimeoutStopSec=90` | Exceeds `SCHEDULER_SHUTDOWN_GRACE` (60s) so systemd does not SIGKILL during a legitimate drain. |
 | `ReadWritePaths` | `ProtectSystem=strict` makes the filesystem read-only; the daemon must still write the socket, the task lock files, and the run workspace. |
+| `[Install] WantedBy` | Without it the unit can be started but never enabled. |
 
 ## Single instance
 
@@ -91,10 +169,10 @@ twice, and a control-socket guard that refuses to start when another scheduler
 already answers on the same socket path.
 
 The socket guard is only effective when both instances resolve the same socket
-path. The default is `$HOME/.topsailai/scheduler.sock`, an absolute path that
-does not depend on the working directory, so two daemons started from different
+path. The default is `$HOME/.topsailai/scheduler.sock`, an absolute path that does
+not depend on the working directory, so two daemons started from different
 directories collide on the same socket and the second one is refused. This is a
-code-level guarantee, not a unit-file convention: the unit no longer sets
+code-level guarantee, not a unit-file convention: the unit does not set
 `SCHEDULER_CONTROL_SOCKET` at all.
 
 Starting a second instance manually against the running service is refused:
@@ -104,9 +182,21 @@ control socket stopped: control socket
 "/root/.topsailai/scheduler.sock" is already in use by a running scheduler
 ```
 
+## Rehearsing an install
+
+`make install-dry-run` prints every action without changing anything. It proves
+the render succeeds, the `ReadWritePaths` targets exist and the commands are what
+you expect. It proves nothing about whether the service starts, whether the
+provider answers, or whether a scheduled task runs.
+
+`make -n install` at the **repository root** is not a rehearsal: the root
+`Makefile` forwards through `$(MAKE)`, and make executes a recipe line containing
+`$(MAKE)` even under `-n`, so it would really install. Rehearse from the project
+folder, where the recipe has no `$(MAKE)`, or use `make install-dry-run`.
+
 ## Known limitation
 
-`make clean` deletes `bin/topsailai_scheduler`, which is the unit's `ExecStart`
-target. Running it while the service is enabled leaves the unit unable to start
-until the next build. Run `make build` afterwards, or avoid `make clean` on a
-host where the service is enabled.
+`make clean` deletes `bin/topsailai_scheduler`, which is the build output rather
+than the unit's `ExecStart` target. The installed copy in the executable directory
+is untouched, so a clean no longer leaves the unit unable to start. The next
+`make install` copies the freshly built binary over the installed one.
