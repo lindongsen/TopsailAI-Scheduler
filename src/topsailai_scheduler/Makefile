@@ -90,7 +90,7 @@ _EFFECTIVE_EXPECTED = $(if $(_RELEASE_EXPECTED),$(_RELEASE_EXPECTED),$(EXPECTED_
 .PHONY: all build test cover vet fmt check clean run restart service \
 	install uninstall install-dry-run \
 	version verify-version release-check release release-dry-run \
-	test-version test-version-negative
+	test-version test-version-negative test-deploy
 
 all: check
 
@@ -144,6 +144,15 @@ test-version:
 # takes a few minutes.
 test-version-negative:
 	@bash tests/version/negative.sh
+
+# test-deploy runs the deploy path-resolution suite.
+#
+# It is read-only: it renders units into .tmp and never installs one, creates a
+# host directory, or restarts a service. It is separate from `check` because it
+# exercises shell scripts rather than Go code, and separate from `test-version`
+# because a version defect and a path defect are different failures.
+test-deploy:
+	@bash tests/deploy/run.sh
 
 # run starts the daemon from the project root.
 run: build

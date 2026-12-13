@@ -29,7 +29,7 @@ one folder per component, both under the product's install root.
 | Binary | `{TOPSAILAI_HOME}/bin/topsailai_scheduler` | The product keeps every executable in one directory, and it sits outside every git checkout, so `make clean` cannot delete the unit's `ExecStart` target. |
 | Provider | `{SCHEDULER_HOME}/providers/scheduler-provider-topsailai/bin/` | The unit names it by absolute path and `run` exits without it. It belongs to the scheduler, so it lives in the scheduler's folder. |
 | Unit | `/etc/systemd/system/topsailai_scheduler.service` | systemd's own directory. |
-| Tasks | `{SCHEDULER_HOME}/tasks` | Operator content, outside the code tree. |
+| Tasks | `{TOPSAILAI_RUNTIME_HOME}/scheduler/tasks` | Operator content, outside the code tree, under the runtime home rather than the install root. |
 | State | `{SCHEDULER_HOME}/state` | Holds the control socket, so it must be writable under `ProtectSystem=strict`. |
 | Skills | none | The scheduler ships no skill. Nothing is installed under the skills directory. |
 
@@ -90,10 +90,11 @@ repository or reflection folder lives elsewhere needs no source edit:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TOPSAILAI_HOME` | `/topsailai` | Install root. Everything else derives from it. |
+| `TOPSAILAI_HOME` | `/topsailai` | Install root. The executable directory and the scheduler folder derive from it. |
+| `TOPSAILAI_RUNTIME_HOME` | resolved, see below | Runtime home. The tasks folder derives from it. |
 | `TOPSAILAI_BIN_DIR` | `$TOPSAILAI_HOME/bin` | Executable directory; also the unit's `PATH` entry. |
 | `SCHEDULER_HOME` | `$TOPSAILAI_HOME/scheduler` | The scheduler's own folder. |
-| `SCHEDULER_TASKS_ROOT` | `$SCHEDULER_HOME/tasks` | The task tree. |
+| `SCHEDULER_TASKS_ROOT` | `$TOPSAILAI_RUNTIME_HOME/scheduler/tasks`, or `$SCHEDULER_HOME/tasks` when `SCHEDULER_HOME` is set | The task tree. |
 | `SCHEDULER_STATE_DIR` | `$SCHEDULER_HOME/state` | Holds the control socket. |
 | `SCHEDULER_WORK_REPO` | `$TOPSAILAI_HOME/workspace` | The repository the daily task commits into; its `.git` and `.gitignore` are granted write access. |
 | `SCHEDULER_REFLECTION_DIR` | `$SCHEDULER_HOME/skills/ai-reflection` | The skill folder the daily task maintains. |
@@ -101,6 +102,30 @@ repository or reflection folder lives elsewhere needs no source edit:
 
 An explicit value always wins, so a caller that passes all six variables keeps
 working unchanged.
+
+### The tasks folder follows the runtime home, not the install root
+
+The install root and the runtime home are two different facts. The install root
+is where the executable is installed; the runtime home is where the product keeps
+operator content, and it is the value the product itself resolves at run time: an
+explicit `TOPSAILAI_HOME`, then `$HOME/.topsailai`, then `/topsailai`.
+
+The deploy scripts resolve the runtime home in that order, with
+`TOPSAILAI_RUNTIME_HOME` as an additional first tier so an operator can name the
+runtime home without also moving the install root.
+
+The tasks folder derives from the runtime home. Deriving it from the install root
+named `/topsailai/scheduler/tasks`, which does not exist, while the daemon and the
+deployed unit both used `/root/.topsailai/scheduler/tasks`. Measured 2026-12-13.
+
+The install root keeps its own default on purpose. `/root/.topsailai/bin` holds no
+scheduler binary, so a unit whose `ExecStart` or `PATH` followed the runtime home
+would fail to start. Only the operator-content defaults follow the runtime home;
+`ExecStart`, `PATH` and the provider path stay under the install root.
+
+An explicit `SCHEDULER_HOME` still decides the tasks folder, so a caller that
+names the scheduler folder keeps that layout instead of silently getting a folder
+under a different root.
 
 On this host the two defaults that do not exist are the work repository and the
 reflection folder, so a real install passes them explicitly:

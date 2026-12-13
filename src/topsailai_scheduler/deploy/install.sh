@@ -26,10 +26,21 @@
 #   TOPSAILAI_HOME=/topsailai            install root
 #   TOPSAILAI_BIN_DIR=$TOPSAILAI_HOME/bin        executable directory
 #   SCHEDULER_HOME=$TOPSAILAI_HOME/scheduler     the scheduler's own folder
+#   TOPSAILAI_RUNTIME_HOME               runtime home, resolved as an explicit
+#                                        value, then TOPSAILAI_HOME, then
+#                                        $HOME/.topsailai, then /topsailai
 #
-# The remaining unit values (tasks root, state dir, work repo, reflection dir,
-# CLI dir) are derived by render-unit.sh from the same root. Pass any of them in
-# the environment to override one.
+# The tasks folder follows the runtime home, not the install root, because the
+# two are different facts: the executable is installed under /topsailai while the
+# product keeps operator content under $HOME/.topsailai. Deriving the tasks
+# folder from the install root named /topsailai/scheduler/tasks, which does not
+# exist, while the daemon and the deployed unit used
+# /root/.topsailai/scheduler/tasks. An explicit SCHEDULER_HOME still decides the
+# tasks folder, so a caller that names the scheduler folder keeps that layout.
+#
+# The remaining unit values (state dir, work repo, reflection dir, CLI dir) are
+# derived by render-unit.sh from the install root. Pass any of them in the
+# environment to override one.
 #
 # TOPSAILAI_HOME is an install-time input only. The rendered unit deliberately
 # does NOT export it, because the scheduler provider resolves its own runtime
@@ -59,8 +70,8 @@ Options:
   --no-start       Install and enable the unit, but do not start it
   -h, --help       Show this help
 
-Environment overrides: TOPSAILAI_HOME, TOPSAILAI_BIN_DIR, SCHEDULER_HOME,
-SCHEDULER_TASKS_ROOT, SCHEDULER_STATE_DIR, SCHEDULER_SOCKET_DIR,
+Environment overrides: TOPSAILAI_HOME, TOPSAILAI_RUNTIME_HOME, TOPSAILAI_BIN_DIR,
+SCHEDULER_HOME, SCHEDULER_TASKS_ROOT, SCHEDULER_STATE_DIR, SCHEDULER_SOCKET_DIR,
 SCHEDULER_RUN_ROOT, SCHEDULER_WORK_REPO, SCHEDULER_REFLECTION_DIR,
 TOPSAILAI_CLI_DIR.
 USAGE
@@ -110,12 +121,39 @@ esac
 
 bin_dir=${TOPSAILAI_BIN_DIR:-$prefix/bin}
 scheduler_home=${SCHEDULER_HOME:-$prefix/scheduler}
+# The runtime home is where the product keeps operator content, and it is not the
+# install root. The product resolves it in this order: an explicit
+# TOPSAILAI_RUNTIME_HOME, then TOPSAILAI_HOME, then $HOME/.topsailai, then
+# /topsailai. render-unit.sh implements the same order; this script resolves it
+# too because it creates the tasks folder before the renderer runs, and the two
+# must agree or the unit would name a folder this script never created.
+#
+# It is passed to the renderer explicitly. Without that, the renderer would see
+# the TOPSAILAI_HOME=$prefix this script exports and take tier two, which is the
+# install root, and the tasks folder would silently return to
+# /topsailai/scheduler/tasks.
+runtime_home=${TOPSAILAI_RUNTIME_HOME:-${TOPSAILAI_HOME:-${HOME:-/root}/.topsailai}}
+case $runtime_home in
+    /*) ;;
+    *)
+        echo "install: the runtime home must be an absolute path, got: $runtime_home" >&2
+        exit 2
+        ;;
+esac
 # The state and tasks folders are derived here as well as in render-unit.sh,
 # because this script creates them before the ReadWritePaths check. Both are
 # passed to the renderer explicitly, so the unit and the directories this script
 # creates cannot disagree: one value, one source.
+#
+# The tasks folder follows the runtime home unless SCHEDULER_HOME was named
+# explicitly, in which case the caller asked for that layout and keeps it.
 state_dir=${SCHEDULER_STATE_DIR:-$scheduler_home/state}
-tasks_root=${SCHEDULER_TASKS_ROOT:-$scheduler_home/tasks}
+if [ -n "${SCHEDULER_HOME:-}" ]; then
+    tasks_root_default=$scheduler_home/tasks
+else
+    tasks_root_default=$runtime_home/scheduler/tasks
+fi
+tasks_root=${SCHEDULER_TASKS_ROOT:-$tasks_root_default}
 # The socket folder follows the product's own rule: the control socket is
 # anchored to the home directory, not to the install root, so this default must
 # match or the unit would grant a folder the daemon never writes.
@@ -180,6 +218,7 @@ tmp_unit=$(mktemp "${TMPDIR:-/tmp}/topsailai_scheduler.service.XXXXXX")
 trap 'rm -f "$tmp_unit"' EXIT INT TERM
 
 TOPSAILAI_HOME=$prefix \
+TOPSAILAI_RUNTIME_HOME=$runtime_home \
 TOPSAILAI_BIN_DIR=$bin_dir \
 SCHEDULER_HOME=$scheduler_home \
 SCHEDULER_STATE_DIR=$state_dir \

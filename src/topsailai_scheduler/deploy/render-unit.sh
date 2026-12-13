@@ -78,10 +78,39 @@ require_absolute() {
     esac
 }
 
-# The install root is the one value everything else derives from. The default is
-# the product's documented install prefix, not the ambient value: the product's
-# own resolution would fall back to $HOME/.topsailai, and an inherited value
-# would silently install to the wrong tree.
+# runtime_home_default prints the runtime home the product would resolve, in the
+# product's own order: an explicit TOPSAILAI_RUNTIME_HOME, then TOPSAILAI_HOME,
+# then $HOME/.topsailai, then /topsailai.
+#
+# It is a function rather than a nested command substitution because the order is
+# the whole point of the value, and a reader must be able to check it against
+# docs/Deployment.md line by line. A nested `default_value` call expresses the
+# same thing in a form where one missing parenthesis silently changes the order.
+#
+# TOPSAILAI_RUNTIME_HOME is checked here rather than by the caller so the caller
+# reads as one assignment. The caller still passes the result through
+# require_absolute, so a relative value is refused whichever tier supplied it.
+runtime_home_default() {
+    for candidate in "${TOPSAILAI_RUNTIME_HOME:-}" "${TOPSAILAI_HOME:-}" \
+        "${HOME:+$HOME/.topsailai}" /topsailai; do
+        if [ -n "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    # Unreachable: /topsailai is a literal and is never empty. The fallback keeps
+    # the function total rather than returning an empty string that the caller
+    # would then refuse with a confusing message.
+    printf '%s' /topsailai
+}
+
+# The install root is where the executable and the scheduler's own folder live.
+# Its default is the product's documented install prefix, not the ambient value:
+# the product's own resolution would fall back to $HOME/.topsailai, and an
+# inherited value would silently install to the wrong tree.
+#
+# It is deliberately NOT the runtime home. The tasks folder follows the runtime
+# home instead, because the two are different facts; see runtime_home below.
 topsailai_home=$(require_absolute TOPSAILAI_HOME "$(default_value TOPSAILAI_HOME /topsailai)")
 
 # The executable directory is a sibling of the scheduler folder, not a child of
@@ -94,11 +123,42 @@ topsailai_bin_dir=$(require_absolute TOPSAILAI_BIN_DIR \
 scheduler_home=$(require_absolute SCHEDULER_HOME \
     "$(default_value SCHEDULER_HOME "$topsailai_home/scheduler")")
 
-# Tasks live outside the code tree. Keeping them under the scheduler folder means
-# one directory holds everything the scheduler owns, so a backup or a removal
-# touches one path.
+# The runtime home is where the product keeps operator content, and it is NOT the
+# install root. The product resolves it at run time in this order: an explicit
+# TOPSAILAI_HOME, then $HOME/.topsailai, then /topsailai (docs/Deployment.md,
+# "Why the unit does not export TOPSAILAI_HOME"). The deploy scripts implemented
+# only the last tier, so a bare render named /topsailai/scheduler/tasks while the
+# daemon and the deployed unit used /root/.topsailai/scheduler/tasks.
+#
+# TOPSAILAI_RUNTIME_HOME is the first tier here so an operator can name the
+# runtime home without also moving the install root. Without it, the only way to
+# move the tasks folder would be to move ExecStart, PATH and the provider path
+# with it, and /root/.topsailai/bin holds no scheduler binary, so the unit would
+# stop starting.
+#
+# This value deliberately does NOT feed topsailai_home. The install root stays
+# /topsailai by default, because that is where the executable is installed; only
+# the operator-content defaults follow the runtime home.
+runtime_home=$(require_absolute TOPSAILAI_RUNTIME_HOME "$(runtime_home_default)")
+
+# Tasks live outside the code tree. The default follows the runtime home rather
+# than the install root, because the two are different facts: the install root is
+# where the executable lives, while the runtime home is where the product keeps
+# operator content, and on this host they are /topsailai and /root/.topsailai.
+# Deriving the tasks folder from the install root put it at
+# /topsailai/scheduler/tasks, which does not exist, while the daemon's own
+# resolution and the deployed unit both use /root/.topsailai/scheduler/tasks.
+#
+# An explicit SCHEDULER_HOME still controls the tasks folder, so a caller that
+# names the scheduler folder keeps the layout it asked for instead of silently
+# getting a folder under a different root.
+if [ -n "${SCHEDULER_HOME:-}" ]; then
+    tasks_root_default="$scheduler_home/tasks"
+else
+    tasks_root_default="$runtime_home/scheduler/tasks"
+fi
 tasks_root=$(require_absolute SCHEDULER_TASKS_ROOT \
-    "$(default_value SCHEDULER_TASKS_ROOT "$scheduler_home/tasks")")
+    "$(default_value SCHEDULER_TASKS_ROOT "$tasks_root_default")")
 
 # The state folder holds the control socket, so it must be writable under
 # ProtectSystem=strict.
