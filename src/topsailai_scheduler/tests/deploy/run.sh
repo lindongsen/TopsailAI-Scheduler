@@ -33,6 +33,23 @@ rm -rf "${WORK}"
 mkdir -p "${WORK}"
 trap 'rm -rf "${WORK}"' EXIT
 
+# SUITE_CLI_DIR holds a fake topsailai executable, and it is the default PATH the
+# renderer sees.
+#
+# The renderer refuses to emit a unit when it cannot find the topsailai CLI,
+# because a PATH entry without that executable installs a unit that fails at run
+# time. That refusal is correct, but it would make this suite pass only on a host
+# that happens to have the CLI installed. A suite that cannot run on a fresh
+# checkout proves nothing about a fresh host, so the default PATH is a scratch
+# folder holding a stub instead of the caller's PATH.
+#
+# A case that is about PATH passes its own value, which wins: `env` applies
+# repeated assignments left to right, so the later one is the effective one.
+SUITE_CLI_DIR="${WORK}/suite-cli-bin"
+mkdir -p "${SUITE_CLI_DIR}"
+printf '#!/bin/sh\nexit 0\n' >"${SUITE_CLI_DIR}/topsailai"
+chmod 0755 "${SUITE_CLI_DIR}/topsailai"
+
 # render runs the renderer with a controlled environment and prints the unit.
 #
 # The environment is cleared of every variable the renderer reads, so an
@@ -43,6 +60,7 @@ render() {
         -u TOPSAILAI_CLI_DIR -u SCHEDULER_HOME -u SCHEDULER_TASKS_ROOT \
         -u SCHEDULER_STATE_DIR -u SCHEDULER_SOCKET_DIR -u SCHEDULER_RUN_ROOT \
         -u SCHEDULER_WORK_REPO -u SCHEDULER_REFLECTION_DIR \
+        PATH="${SUITE_CLI_DIR}:/usr/bin:/bin" \
         "$@" sh "${RENDER}"
 }
 
@@ -110,9 +128,13 @@ check_tasks_root_follows_the_runtime_home() {
 # check_install_root_is_isolated verifies the fix did not move the executable.
 #
 # This is the constraint that shaped the whole change. /root/.topsailai/bin holds
-# no scheduler binary, so a unit whose ExecStart or PATH followed the runtime home
-# would fail to start. The assertion is on the rendered unit rather than on the
-# script, because that is what systemd reads.
+# no scheduler binary, so a unit whose ExecStart followed the runtime home would
+# fail to start. The assertion is on the rendered unit rather than on the script,
+# because that is what systemd reads.
+#
+# PATH is asserted separately, in check_cli_dir_holds_the_cli. It must name a
+# folder that really holds the topsailai CLI, and that folder is a site value, so
+# it is not necessarily the install root.
 check_install_root_is_isolated() {
     printf '\n[install root is isolated]\n'
 
@@ -122,10 +144,88 @@ check_install_root_is_isolated() {
         assert_equals "/topsailai/bin/topsailai_scheduler run" \
             "$(field "${unit}" ExecStart)" \
             "ExecStart stays under the install root for: ${case}"
-        assert_matches '^/topsailai/bin:' \
-            "$(field "${unit}" Environment=PATH)" \
-            "PATH stays under the install root for: ${case}"
     done
+}
+
+# first_path_entry prints the first entry of the unit's PATH.
+#
+# The renderer puts the CLI folder first, so this is the value under test. It is
+# read from the rendered unit rather than from the script, because the unit is
+# what systemd reads.
+first_path_entry() {
+    printf '%s' "$(field "$1" Environment=PATH)" | cut -d: -f1
+}
+
+# check_cli_dir_holds_the_cli verifies PATH names a folder that really holds the
+# topsailai CLI.
+#
+# The provider runs `topsailai workspace agent ...` by name, so a PATH entry
+# without that executable installs a unit that starts and then fails every task.
+# Measured 2026-12-14: the default was the install root, /topsailai/bin held
+# topsailai-data and topsailai_scheduler and no topsailai at all, and the deployed
+# unit only worked because it had been edited by hand to name another folder.
+#
+# The fake CLI lives in a scratch folder under WORK rather than in a real
+# directory on this machine, so each case proves the resolution rule instead of
+# proving that this host happens to have a CLI somewhere.
+check_cli_dir_holds_the_cli() {
+    printf '\n[PATH names a folder that holds the CLI]\n'
+
+    scratch_cli="${WORK}/cli-bin"
+    mkdir -p "${scratch_cli}"
+    printf '#!/bin/sh\nexit 0\n' >"${scratch_cli}/topsailai"
+    chmod 0755 "${scratch_cli}/topsailai"
+
+    # Tier two: the install root holds no CLI, so the folder found on PATH wins.
+    unit=$(render HOME=/root PATH="${scratch_cli}:/usr/bin:/bin")
+    assert_equals "${scratch_cli}" "$(first_path_entry "${unit}")" \
+        "the CLI folder found on PATH becomes the PATH entry"
+
+    # The assertion that matters is not the string but the executable: the first
+    # PATH entry must really contain topsailai, or the unit fails at run time.
+    entry=$(first_path_entry "${unit}")
+    if [ -x "${entry}/topsailai" ]; then
+        pass "the first PATH entry holds an executable topsailai"
+    else
+        fail "the first PATH entry holds an executable topsailai" \
+            "no executable at ${entry}/topsailai"
+    fi
+
+    # Tier one: a CLI installed into the executable directory beats PATH, because
+    # that is the documented install layout.
+    scratch_install="${WORK}/install-bin"
+    mkdir -p "${scratch_install}"
+    printf '#!/bin/sh\nexit 0\n' >"${scratch_install}/topsailai"
+    chmod 0755 "${scratch_install}/topsailai"
+    unit=$(render HOME=/root TOPSAILAI_BIN_DIR="${scratch_install}" \
+        PATH="${scratch_cli}:/usr/bin:/bin")
+    assert_equals "${scratch_install}" "$(first_path_entry "${unit}")" \
+        "a CLI in the executable directory beats the one on PATH"
+
+    # An explicit value is the operator's assertion about the host, so it is not
+    # probed and wins over both tiers.
+    unit=$(render HOME=/root TOPSAILAI_CLI_DIR=/opt/explicit/bin \
+        PATH="${scratch_cli}:/usr/bin:/bin")
+    assert_equals "/opt/explicit/bin" "$(first_path_entry "${unit}")" \
+        "an explicit TOPSAILAI_CLI_DIR wins over every probe"
+}
+
+# check_cli_dir_fails_closed verifies a host with no CLI is refused.
+#
+# Emitting a PATH entry that does not contain the CLI installs a unit that fails
+# at run time, and the operator then sees a task failure rather than a missing
+# executable. The renderer must refuse instead, and it must refuse before writing
+# anything to stdout so a broken render never reaches the caller as if it were
+# valid.
+check_cli_dir_fails_closed() {
+    printf '\n[no CLI is refused]\n'
+
+    render HOME=/root PATH=/usr/bin:/bin >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 1 "$?" "a host with no topsailai CLI is refused"
+    assert_equals "0" "$(wc -c <"${WORK}/out" | tr -d ' ')" \
+        "the refusal writes nothing to stdout"
+    assert_contains "$(cat "${WORK}/err")" "TOPSAILAI_CLI_DIR" \
+        "the refusal names the override that fixes it"
 }
 
 # check_relative_values_are_refused verifies a relative path cannot reach a unit.
@@ -166,6 +266,7 @@ check_install_agrees_with_the_renderer() {
     env -u TOPSAILAI_HOME -u TOPSAILAI_RUNTIME_HOME -u SCHEDULER_HOME \
         -u SCHEDULER_TASKS_ROOT -u SCHEDULER_STATE_DIR -u SCHEDULER_SOCKET_DIR \
         -u SCHEDULER_RUN_ROOT -u SCHEDULER_REFLECTION_DIR \
+        PATH="${SUITE_CLI_DIR}:/usr/bin:/bin" \
         HOME=/root SCHEDULER_WORK_REPO="${scratch_repo}" \
         sh "${INSTALL}" --dry-run >"${WORK}/install.out" 2>&1
     assert_exit 0 "$?" "a dry run with an existing work repository succeeds"
@@ -196,6 +297,7 @@ check_install_refuses_a_missing_work_repo() {
 
     env -u TOPSAILAI_HOME -u TOPSAILAI_RUNTIME_HOME -u SCHEDULER_HOME \
         -u SCHEDULER_TASKS_ROOT -u SCHEDULER_WORK_REPO \
+        PATH="${SUITE_CLI_DIR}:/usr/bin:/bin" \
         HOME=/root sh "${INSTALL}" --dry-run >"${WORK}/out" 2>&1
     assert_exit 1 "$?" "a dry run without an existing work repository is refused"
     assert_contains "$(cat "${WORK}/out")" "SCHEDULER_WORK_REPO" \
@@ -209,6 +311,8 @@ main() {
     check_syntax
     check_tasks_root_follows_the_runtime_home
     check_install_root_is_isolated
+    check_cli_dir_holds_the_cli
+    check_cli_dir_fails_closed
     check_relative_values_are_refused
     check_install_agrees_with_the_renderer
     check_install_refuses_a_missing_work_repo

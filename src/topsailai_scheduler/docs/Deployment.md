@@ -98,7 +98,7 @@ repository or reflection folder lives elsewhere needs no source edit:
 | `SCHEDULER_STATE_DIR` | `$SCHEDULER_HOME/state` | Holds the control socket. |
 | `SCHEDULER_WORK_REPO` | `$TOPSAILAI_HOME/workspace` | The repository the daily task commits into; its `.git` and `.gitignore` are granted write access. |
 | `SCHEDULER_REFLECTION_DIR` | `$SCHEDULER_HOME/skills/ai-reflection` | The skill folder the daily task maintains. |
-| `TOPSAILAI_CLI_DIR` | `$TOPSAILAI_BIN_DIR` | The folder holding the `topsailai` CLI the provider invokes by name. |
+| `TOPSAILAI_CLI_DIR` | resolved, see below | The folder holding the `topsailai` CLI the provider invokes by name. |
 
 An explicit value always wins, so a caller that passes all six variables keeps
 working unchanged.
@@ -119,13 +119,40 @@ named `/topsailai/scheduler/tasks`, which does not exist, while the daemon and t
 deployed unit both used `/root/.topsailai/scheduler/tasks`. Measured 2026-12-13.
 
 The install root keeps its own default on purpose. `/root/.topsailai/bin` holds no
-scheduler binary, so a unit whose `ExecStart` or `PATH` followed the runtime home
-would fail to start. Only the operator-content defaults follow the runtime home;
-`ExecStart`, `PATH` and the provider path stay under the install root.
+scheduler binary, so a unit whose `ExecStart` followed the runtime home would fail
+to start. Only the operator-content defaults follow the runtime home; `ExecStart`
+and the provider path stay under the install root.
 
 An explicit `SCHEDULER_HOME` still decides the tasks folder, so a caller that
 names the scheduler folder keeps that layout instead of silently getting a folder
 under a different root.
+
+### The CLI folder is resolved from the host, not assumed
+
+The provider runs `topsailai workspace agent ...` by name, so the unit's `PATH`
+must contain a folder that really holds that executable. The default used to be
+`$TOPSAILAI_BIN_DIR`, on the reasoning that the product keeps every executable in
+one directory. That reasoning only holds on a host where the CLI is installed into
+the install root. Measured 2026-12-14: `/topsailai/bin` held `topsailai-data` and
+`topsailai_scheduler` and no `topsailai` at all, so a unit rendered from the
+default started and then failed every task with `topsailai: not found`. The
+deployed unit on this host only worked because it had been edited by hand to name
+a different folder, which means the next install from the documented defaults
+would have broken it.
+
+The default is now resolved in this order:
+
+1. `$TOPSAILAI_BIN_DIR/topsailai`, when it is executable. This is the documented
+   install layout, so it wins when the CLI really is installed there.
+2. the directory of the `topsailai` found on `PATH`, which is where a host that
+   runs the CLI from a source checkout keeps it.
+3. otherwise a hard error naming `TOPSAILAI_CLI_DIR`, because a `PATH` entry that
+   does not contain the CLI installs a unit that fails at run time, and a failure
+   at install time is the only one an operator can act on.
+
+An explicit `TOPSAILAI_CLI_DIR` is not probed: it is the operator's assertion
+about the host, and only its shape is checked, like every other value. The default
+is the script's own guess, so the script must prove it.
 
 On this host the two defaults that do not exist are the work repository and the
 reflection folder, so a real install passes them explicitly:
@@ -180,7 +207,7 @@ systemctl stop topsailai_scheduler    # drain runs, then stop
 | `SCHEDULER_CONTROL_SOCKET` | Not set. Its default is absolute, so the single-instance guard cannot be defeated by starting the daemon from another directory. |
 | `SCHEDULER_TASKS_ROOT` | Tasks live outside the code tree; the default relative `tasks` would point at the wrong folder. |
 | `SCHEDULER_DEFAULT_PROVIDER_PATH` | Has no default; `run` exits without it. |
-| `PATH` | The provider invokes the `topsailai` CLI by name, and the systemd default `PATH` does not contain it. |
+| `PATH` | The provider invokes the `topsailai` CLI by name, and the systemd default `PATH` does not contain it. The first entry is resolved from the host and refused when no CLI is found, so the unit never names a folder without the executable. |
 | `SCHEDULER_LOG_OUTPUT=stdout` | Lets journald own capture and rotation instead of running a second rotation scheme. |
 | `TimeoutStopSec=90` | Exceeds `SCHEDULER_SHUTDOWN_GRACE` (60s) so systemd does not SIGKILL during a legitimate drain. |
 | `ReadWritePaths` | `ProtectSystem=strict` makes the filesystem read-only; the daemon must still write the socket, the task lock files, and the run workspace. |

@@ -38,9 +38,15 @@
 # /root/.topsailai/scheduler/tasks. An explicit SCHEDULER_HOME still decides the
 # tasks folder, so a caller that names the scheduler folder keeps that layout.
 #
-# The remaining unit values (state dir, work repo, reflection dir, CLI dir) are
-# derived by render-unit.sh from the install root. Pass any of them in the
-# environment to override one.
+# The remaining unit values (state dir, work repo, reflection dir) are derived by
+# render-unit.sh from the install root. Pass any of them in the environment to
+# override one.
+#
+# The CLI folder is the exception: it is resolved from the host, because the
+# provider invokes `topsailai` by name and the install root does not necessarily
+# hold it. render-unit.sh looks for an executable at $TOPSAILAI_BIN_DIR/topsailai,
+# then for the topsailai on PATH, and refuses when neither exists. Pass
+# TOPSAILAI_CLI_DIR to name it explicitly.
 #
 # TOPSAILAI_HOME is an install-time input only. The rendered unit deliberately
 # does NOT export it, because the scheduler provider resolves its own runtime

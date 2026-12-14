@@ -9,9 +9,14 @@
 # Usage:
 #   sh deploy/render-unit.sh > /tmp/topsailai_scheduler.service
 #
-# Every value has a default, so a bare run produces a complete unit. An explicit
-# value in the environment always wins, so an existing caller that passes all six
-# variables keeps working unchanged.
+# Every value has a default, so a bare run produces a complete unit, with one
+# documented exception: the folder holding the topsailai CLI is a site value that
+# is resolved from the host being installed and refused when it cannot be found,
+# because a PATH entry naming a folder without the CLI in it produces a unit that
+# starts and then fails every task. See cli_dir below.
+#
+# An explicit value in the environment always wins, so an existing caller that
+# passes all six variables keeps working unchanged.
 #
 # The defaults derive from TOPSAILAI_HOME, the product's install root, which is
 # the name the product's own install layout uses: the executable directory is
@@ -179,11 +184,61 @@ work_repo=$(require_absolute SCHEDULER_WORK_REPO \
 reflection_dir=$(require_absolute SCHEDULER_REFLECTION_DIR \
     "$(default_value SCHEDULER_REFLECTION_DIR "$scheduler_home/skills/ai-reflection")")
 
-# The folder holding the topsailai CLI the provider invokes by name. It is the
-# same executable directory the scheduler binary is installed into, because the
-# product keeps every executable in one place.
-cli_dir=$(require_absolute TOPSAILAI_CLI_DIR \
-    "$(default_value TOPSAILAI_CLI_DIR "$topsailai_bin_dir")")
+# cli_dir_default prints the folder holding the topsailai CLI the provider
+# invokes by name.
+#
+# The provider runs `topsailai workspace agent ...` by name, so the unit's PATH
+# must contain a folder that really holds that executable. The previous default
+# was $topsailai_bin_dir, on the reasoning that the product keeps every
+# executable in one directory. That reasoning only holds on a host where the CLI
+# is installed into the install root: measured 2026-12-14, /topsailai/bin held
+# topsailai-data and topsailai_scheduler and no topsailai at all, so a unit
+# rendered from the default started and then failed every task with
+# "topsailai: not found". The deployed unit on this host only worked because it
+# had been edited by hand to name a different folder.
+#
+# So the default is resolved from the host instead of assumed:
+#
+#   1. $topsailai_bin_dir/topsailai, when it is executable. This is the
+#      documented install layout, so it wins when the CLI really is installed
+#      there.
+#   2. the directory of the topsailai found on PATH, which is where a host that
+#      runs the CLI from a source checkout keeps it.
+#   3. otherwise a hard error naming TOPSAILAI_CLI_DIR, because emitting a PATH
+#      entry that does not contain the CLI installs a unit that fails at run
+#      time, and a failure at install time is the only one an operator can act
+#      on.
+#
+# An explicit TOPSAILAI_CLI_DIR is not probed: it is the operator's assertion
+# about the host, and the renderer checks only its shape, like every other
+# value. The default is the script's own guess, so the script must prove it.
+cli_dir_default() {
+    if [ -x "$topsailai_bin_dir/topsailai" ]; then
+        printf '%s' "$topsailai_bin_dir"
+        return 0
+    fi
+    found=$(command -v topsailai 2>/dev/null || true)
+    if [ -n "$found" ]; then
+        dirname -- "$found"
+        return 0
+    fi
+    echo "render-unit: cannot find the topsailai CLI the provider invokes by name" >&2
+    echo "render-unit: looked for an executable at $topsailai_bin_dir/topsailai and on PATH" >&2
+    echo "render-unit: pass TOPSAILAI_CLI_DIR=<folder holding topsailai> to name it" >&2
+    exit 1
+}
+
+# The CLI folder is resolved in two steps rather than as one nested substitution.
+# A fallible call inlined inside another substitution does not stop the caller:
+# the inner subshell exits, the outer function still runs, and the script goes on
+# with an empty value. Assigning first makes the failure the assignment's own
+# exit status, which `set -e` acts on.
+if [ -n "${TOPSAILAI_CLI_DIR:-}" ]; then
+    cli_dir=$(require_absolute TOPSAILAI_CLI_DIR "$TOPSAILAI_CLI_DIR")
+else
+    cli_dir_resolved=$(cli_dir_default)
+    cli_dir=$(require_absolute TOPSAILAI_CLI_DIR "$cli_dir_resolved")
+fi
 
 # The folder the control socket lives in. The product anchors the socket to the
 # home directory ($HOME/.topsailai/scheduler.sock), not to the install root, so
