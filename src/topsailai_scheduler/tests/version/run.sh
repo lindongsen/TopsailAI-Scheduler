@@ -48,6 +48,17 @@ tag_count() {
 	git -C "${REPO_ROOT}" tag -l | wc -l | tr -d ' '
 }
 
+# remote_tag_count prints how many v* tags the remote holds.
+#
+# The rehearsal's push-safety check compares this before and after, so it must
+# count the same thing both times. A repository with no remote, or an unreachable
+# one, prints 0 for both calls, which is the same answer a repository with no
+# matching tag gives.
+remote_tag_count() {
+	git -C "${REPO_ROOT}" ls-remote --tags origin 'refs/tags/v*' 2>/dev/null |
+		wc -l | tr -d ' '
+}
+
 # check_derivation verifies the version arithmetic against the repository.
 check_derivation() {
 	printf '\n[derivation]\n'
@@ -276,15 +287,26 @@ check_release_dry_run_is_safe() {
 
 	# The rehearsal in the real tree. It must never create a tag, whatever else
 	# it decides.
+	#
+	# The remote tag count is captured before the rehearsal and compared after it,
+	# rather than requiring the remote to hold no tag at all.
+	#
+	# Measured 2026-12-14: this assertion required the remote tag count to be 0,
+	# which passed only while the project had never released. After v0.1.0 was
+	# published the count became 2 (the annotated tag object and its peeled
+	# commit), so the suite failed on a repository that was behaving correctly.
+	# A test that forbids a released project from having a release is testing the
+	# wrong fact.
+	remote_before="$(remote_tag_count)"
 	(cd "${PROJECT_ROOT}" && env -u MAKELEVEL -u MAKEFLAGS make release-dry-run) >"${WORK}/out" 2>&1
 	dry_exit=$?
 	after_dry="$(tag_count)"
 	assert_equals "${before}" "${after_dry}" "make release-dry-run creates no tag"
 
-	# The rehearsal must not have pushed. A push would leave a remote tag, which
-	# is checked by asking the remote rather than the local repository.
-	remote_tags="$(git -C "${REPO_ROOT}" ls-remote --tags origin 'refs/tags/v*' 2>/dev/null | wc -l | tr -d ' ')"
-	assert_equals "0" "${remote_tags}" "the rehearsal pushed no tag to origin"
+	# The rehearsal must not have pushed. A push would leave a NEW remote tag.
+	remote_after="$(remote_tag_count)"
+	assert_equals "${remote_before}" "${remote_after}" \
+		"the rehearsal pushed no tag to origin"
 
 	# While this change is uncommitted the gate must refuse, and the refusal must
 	# name the reason. A rehearsal that silently proceeded on a dirty tree would
@@ -454,31 +476,81 @@ check_override_lock() {
 }
 
 # check_clean_removes_the_stamp verifies a stale stamp cannot outlive its binary.
+#
+# The recipe is executed against a scratch tree, never against the project. The
+# first version ran `make clean` in PROJECT_ROOT, which deleted the real binary,
+# the real stamp and build/output/ — including a release package that had already
+# been archived. A suite that destroys the artifact it is testing cannot be run
+# twice: the second run reported 15 failures that described the suite's own
+# damage rather than a defect in the product.
+#
+# The recipe is still the real one. `make -f <project Makefile>` reads the same
+# clean target, and BIN, STAMP and DEB_OUTPUT_DIR are redirected into the scratch
+# folder. COVERPROFILE is relative, so it lands in the scratch folder because
+# that is the working directory. Nothing in the project is touched, which the
+# final assertion proves rather than assumes.
 check_clean_removes_the_stamp() {
 	printf '\n[clean removes the stamp]\n'
 
-	(cd "${PROJECT_ROOT}" && make clean) >"${WORK}/out" 2>&1
+	# The dry run names the files the recipe would delete. It proves the target
+	# points at the project's own binary and stamp without deleting them.
+	(cd "${PROJECT_ROOT}" && make -n clean) >"${WORK}/out" 2>&1
+	assert_exit 0 "$?" "make -n clean exits 0"
+	assert_contains "$(cat "${WORK}/out")" "bin/topsailai_scheduler" "the clean recipe names the binary"
+	assert_contains "$(cat "${WORK}/out")" "bin/topsailai_scheduler.version" "the clean recipe names the stamp"
+
+	# The scratch tree holds one file at each path the recipe deletes, so a
+	# recipe that silently stopped deleting something is caught.
+	scratch="${WORK}/clean-scratch"
+	rm -rf "${scratch}"
+	mkdir -p "${scratch}/bin" "${scratch}/.tmp" "${scratch}/output"
+	: >"${scratch}/bin/topsailai_scheduler"
+	: >"${scratch}/bin/topsailai_scheduler.version"
+	: >"${scratch}/.tmp/coverage.out"
+	: >"${scratch}/output/topsailai-scheduler.deb"
+
+	(cd "${scratch}" && make -f "${PROJECT_ROOT}/Makefile" clean \
+		BIN="${scratch}/bin/topsailai_scheduler" \
+		STAMP="${scratch}/bin/topsailai_scheduler.version" \
+		DEB_OUTPUT_DIR="${scratch}/output") >"${WORK}/out" 2>&1
 	assert_exit 0 "$?" "make clean succeeds"
 
-	if [ -e "${STAMP}" ]; then
+	if [ -e "${scratch}/bin/topsailai_scheduler.version" ]; then
 		fail "make clean removes the stamp" "the stamp survived"
 	else
 		pass "make clean removes the stamp"
 	fi
-	if [ -e "${BINARY}" ]; then
+	if [ -e "${scratch}/bin/topsailai_scheduler" ]; then
 		fail "make clean removes the binary" "the binary survived"
 	else
 		pass "make clean removes the binary"
 	fi
+	if [ -e "${scratch}/.tmp/coverage.out" ]; then
+		fail "make clean removes the coverage profile" "the profile survived"
+	else
+		pass "make clean removes the coverage profile"
+	fi
+	if [ -e "${scratch}/output/topsailai-scheduler.deb" ]; then
+		fail "make clean removes the package output" "the package survived"
+	else
+		pass "make clean removes the package output"
+	fi
 
 	# A guard run against the cleaned tree must report "could not check" rather
 	# than passing, because there is nothing to check.
-	sh "${GUARD}" >"${WORK}/out" 2>&1
+	sh "${GUARD}" \
+		--binary "${scratch}/bin/topsailai_scheduler" \
+		--stamp "${scratch}/bin/topsailai_scheduler.version" >"${WORK}/out" 2>&1
 	assert_exit 2 "$?" "the guard exits 2 after clean, not 0"
 
-	# Rebuild so the tree is left as it was found.
-	(cd "${PROJECT_ROOT}" && make build) >"${WORK}/out" 2>&1
-	assert_exit 0 "$?" "the rebuild after clean succeeds"
+	# The project's own build must be exactly as it was found. This is the
+	# assertion that would have caught the original defect: the suite deleted the
+	# binary it had just verified, and nothing noticed.
+	if [ -e "${BINARY}" ] && [ -e "${STAMP}" ]; then
+		pass "the clean check left the project's build in place"
+	else
+		fail "the clean check left the project's build in place" "the suite deleted the build it was testing"
+	fi
 }
 # check_version_layout verifies the repository is the release unit.
 #

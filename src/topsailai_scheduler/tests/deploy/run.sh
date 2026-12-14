@@ -50,6 +50,25 @@ mkdir -p "${SUITE_CLI_DIR}"
 printf '#!/bin/sh\nexit 0\n' >"${SUITE_CLI_DIR}/topsailai"
 chmod 0755 "${SUITE_CLI_DIR}/topsailai"
 
+# SUITE_STUB_BIN holds a stub systemctl, and it is prepended to PATH for every
+# postinst invocation.
+#
+# The postinst ends with `systemctl daemon-reload` and `systemctl enable`. Those
+# are correct for a real install, but a test that lets them reach the host's
+# systemd reloads the host's unit files and enables a unit on the machine running
+# the suite. Measured 2026-12-14: the suite created
+# /etc/systemd/system/multi-user.target.wants/topsailai_scheduler.service on this
+# host, because nothing intercepted the call. A suite that changes the host it
+# runs on cannot be trusted to report on it.
+#
+# The stub records each invocation so a case can assert the postinst reached the
+# enable step, without the step doing anything.
+SUITE_STUB_BIN="${WORK}/suite-stub-bin"
+mkdir -p "${SUITE_STUB_BIN}"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexit 0\n' \
+    "${WORK}/systemctl.calls" >"${SUITE_STUB_BIN}/systemctl"
+chmod 0755 "${SUITE_STUB_BIN}/systemctl"
+
 # render runs the renderer with a controlled environment and prints the unit.
 #
 # The environment is cleared of every variable the renderer reads, so an
@@ -341,9 +360,12 @@ check_postinst_refuses_a_shadowing_etc_unit() {
 
     # A shadowing unit is present and the operator did not opt in: the install is
     # refused, nothing is written, and the refusal names both ways forward.
+    #
+    # PATH puts the stub systemctl first, so the enable step at the end of the
+    # postinst records a call instead of enabling a unit on this host.
     : >"${WORK}/etc/topsailai_scheduler.service"
-    env -u SCHEDULER_ALLOW_ETC_UNIT sh "${postinst}" configure \
-        >"${WORK}/out" 2>"${WORK}/err"
+    env -u SCHEDULER_ALLOW_ETC_UNIT PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
     assert_exit 1 "$?" "a shadowing /etc unit is refused"
     assert_equals "0" "$(wc -c <"${WORK}/out" | tr -d ' ')" \
         "the refusal writes nothing to stdout"
@@ -355,8 +377,8 @@ check_postinst_refuses_a_shadowing_etc_unit() {
 
     # The same host with the opt-in set: the install proceeds and says loudly
     # that the packaged unit will not be the one in use.
-    SCHEDULER_ALLOW_ETC_UNIT=1 sh "${postinst}" configure \
-        >"${WORK}/out" 2>"${WORK}/err"
+    SCHEDULER_ALLOW_ETC_UNIT=1 PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
     assert_exit 0 "$?" "the opt-in lets the install proceed"
     assert_contains "$(cat "${WORK}/err")" "will NOT be used" \
         "the opt-in still reports that the packaged unit is inert"
@@ -364,14 +386,139 @@ check_postinst_refuses_a_shadowing_etc_unit() {
     # No shadowing unit: the install is silent about precedence and installs.
     rm -f "${WORK}/etc/topsailai_scheduler.service" \
         "${WORK}/lib/topsailai_scheduler.service"
-    env -u SCHEDULER_ALLOW_ETC_UNIT sh "${postinst}" configure \
-        >"${WORK}/out" 2>"${WORK}/err"
+    env -u SCHEDULER_ALLOW_ETC_UNIT PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
     assert_exit 0 "$?" "a host without a shadowing unit installs"
     assert_equals "yes" \
         "$([ -e "${WORK}/lib/topsailai_scheduler.service" ] && echo yes || echo no)" \
         "the unit is installed into the package directory"
     assert_equals "" "$(cat "${WORK}/err")" \
         "a host without a shadowing unit is not warned"
+
+    # The enable step ran, but against the stub. This is the assertion that keeps
+    # the isolation honest: if the stub were bypassed, the call would reach the
+    # host's systemd and this file would stay empty.
+    assert_contains "$(cat "${WORK}/systemctl.calls" 2>/dev/null)" "enable" \
+        "the enable step reached the stub rather than the host systemd"
+}
+
+# check_postinst_uses_the_packaged_cli_dir verifies the build-time answer is used.
+#
+# The package can carry the CLI folder it was built for, so a host whose CLI lives
+# outside PATH installs without repeating the folder on the command line. The
+# value must reach the renderer, an empty value must mean "resolve from the host",
+# and an explicit environment value must still win so an operator can override a
+# package built for a different host.
+#
+# The renderer is a stub that records the TOPSAILAI_CLI_DIR it received. That is
+# the assertion that matters: a postinst that reads the file but does not pass the
+# value on would look correct in the source and change nothing.
+check_postinst_uses_the_packaged_cli_dir() {
+    printf '\n[postinst uses the packaged CLI folder]\n'
+
+    postinst="${WORK}/postinst-cli.sh"
+    sed -e 's/\$\${/${/g' \
+        -e "s|\${lib_home}|${WORK}/libhome|" \
+        -e "s|\${bin_dir}|${WORK}/bin|" \
+        -e "s|\${scheduler_home}|${WORK}/sched|" \
+        -e "s|\${unit_name}|topsailai_scheduler|" \
+        -e "s|/etc/systemd/system|${WORK}/etc|" \
+        -e "s|/lib/systemd/system|${WORK}/lib|" \
+        "${PROJECT_ROOT}/build/template/postinst" >"${postinst}"
+
+    sh -n "${postinst}" 2>"${WORK}/err"
+    assert_exit 0 "$?" "the rendered postinst parses"
+
+    # The stub renderer records the value it was given and emits a minimal unit,
+    # so the install step has something to install.
+    mkdir -p "${WORK}/sched/deploy" "${WORK}/etc" "${WORK}/lib" "${WORK}/home"
+    printf '#!/bin/sh\nprintf "%%s\\n" "${TOPSAILAI_CLI_DIR}" >"%s"\n' \
+        "${WORK}/renderer.saw" >"${WORK}/sched/deploy/render-unit.sh"
+    printf 'echo "[Unit]"\necho "Description=stub"\n' \
+        >>"${WORK}/sched/deploy/render-unit.sh"
+    chmod 0755 "${WORK}/sched/deploy/render-unit.sh"
+
+    conf="${WORK}/sched/deploy/cli-dir.conf"
+
+    # A package built for a host whose CLI is outside PATH carries the answer.
+    # The folder must really hold an executable, because the postinst probes a
+    # baked value before trusting it: a baked value is the builder's guess about
+    # one host, and a guess that names a folder without the CLI would install a
+    # unit that starts and then fails every task.
+    site_cli="${WORK}/site-cli/bin"
+    mkdir -p "${site_cli}"
+    printf '#!/bin/sh\nexit 0\n' >"${site_cli}/topsailai"
+    chmod 0755 "${site_cli}/topsailai"
+
+    printf 'TOPSAILAI_CLI_DIR=%s\n' "${site_cli}" >"${conf}"
+    env -u TOPSAILAI_CLI_DIR -u SCHEDULER_ALLOW_ETC_UNIT \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a package carrying a CLI folder installs"
+    assert_equals "${site_cli}" "$(cat "${WORK}/renderer.saw")" \
+        "the packaged CLI folder reaches the renderer"
+    assert_contains "$(cat "${WORK}/out")" "using the packaged CLI folder" \
+        "the install reports which folder it used"
+
+    # A baked value naming a folder without the CLI is a stale guess, not an
+    # operator instruction, so it is refused and host resolution takes over.
+    # This is the case that would otherwise reopen the "topsailai: not found"
+    # defect: a package built on a host with a source checkout, installed on a
+    # host whose CLI is a package.
+    printf 'TOPSAILAI_CLI_DIR=%s\n' "${WORK}/no-such-cli/bin" >"${conf}"
+    env -u TOPSAILAI_CLI_DIR -u SCHEDULER_ALLOW_ETC_UNIT \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a stale packaged CLI folder still installs"
+    assert_equals "" "$(cat "${WORK}/renderer.saw")" \
+        "a stale packaged CLI folder is not passed to the renderer"
+    assert_contains "$(cat "${WORK}/err")" "holds no topsailai" \
+        "the stale packaged folder is reported"
+    assert_contains "$(cat "${WORK}/err")" "make deb TOPSAILAI_CLI_DIR=" \
+        "the report says how to rebuild the package"
+
+    # An empty value is the portable package: the renderer resolves from the host.
+    printf 'TOPSAILAI_CLI_DIR=\n' >"${conf}"
+    env -u TOPSAILAI_CLI_DIR -u SCHEDULER_ALLOW_ETC_UNIT \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a portable package installs"
+    assert_equals "" "$(cat "${WORK}/renderer.saw")" \
+        "an empty packaged value leaves resolution to the renderer"
+    assert_not_matches "using the packaged CLI folder" "$(cat "${WORK}/out")" \
+        "a portable package does not claim a packaged folder"
+
+    # An explicit environment value wins, so a package built for one host can be
+    # installed on another without rebuilding it. It is not probed, because it is
+    # the operator speaking rather than a build-time guess.
+    printf 'TOPSAILAI_CLI_DIR=%s\n' "${site_cli}" >"${conf}"
+    env -u SCHEDULER_ALLOW_ETC_UNIT TOPSAILAI_CLI_DIR=/override/bin \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "an explicit CLI folder installs over a packaged one"
+    assert_equals "/override/bin" "$(cat "${WORK}/renderer.saw")" \
+        "an explicit TOPSAILAI_CLI_DIR beats the packaged value"
+
+    # The file is read, not sourced. A line carrying a shell command must not run:
+    # sourcing would execute it, and the package would run whatever the file says.
+    marker="${WORK}/sourced-marker"
+    printf 'TOPSAILAI_CLI_DIR=%s; touch %s\n' "${site_cli}" "${marker}" >"${conf}"
+    env -u TOPSAILAI_CLI_DIR -u SCHEDULER_ALLOW_ETC_UNIT \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_equals "no" \
+        "$([ -e "${marker}" ] && echo yes || echo no)" \
+        "a command in the configuration file is not executed"
+
+    # A missing file is not an error: a package built before this file existed
+    # still installs, and the renderer resolves from the host.
+    rm -f "${conf}"
+    env -u TOPSAILAI_CLI_DIR -u SCHEDULER_ALLOW_ETC_UNIT \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a package without the configuration file installs"
+    assert_equals "" "$(cat "${WORK}/renderer.saw")" \
+        "a missing configuration file leaves resolution to the renderer"
 }
 
 main() {
@@ -387,6 +534,7 @@ main() {
     check_install_agrees_with_the_renderer
     check_install_refuses_a_missing_work_repo
     check_postinst_refuses_a_shadowing_etc_unit
+    check_postinst_uses_the_packaged_cli_dir
 
     summary
 }
