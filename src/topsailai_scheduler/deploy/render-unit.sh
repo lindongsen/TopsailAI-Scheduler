@@ -240,6 +240,20 @@ else
     cli_dir=$(require_absolute TOPSAILAI_CLI_DIR "$cli_dir_resolved")
 fi
 
+# --print-cli-dir prints the resolved folder and exits, so a caller that needs
+# the same answer reuses this resolution instead of copying it. The package build
+# is that caller: it bakes the answer into the package so an install on this host
+# needs no variable. A second copy of the resolution order in the Makefile would
+# drift from this one, and the two would disagree exactly when a host changes.
+#
+# It exits before the remaining values are resolved, because those are unit
+# content rather than the CLI folder, and a caller asking only for the folder
+# must not fail on an unrelated value.
+if [ "${1:-}" = "--print-cli-dir" ]; then
+    printf '%s\n' "$cli_dir"
+    exit 0
+fi
+
 # The folder the control socket lives in. The product anchors the socket to the
 # home directory ($HOME/.topsailai/scheduler.sock), not to the install root, so
 # this default must follow the same rule or the unit would grant write access to

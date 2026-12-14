@@ -89,7 +89,7 @@ if [ "$DRY_RUN" = "1" ]; then
     printf 'release: would run: make clean\n'
     printf 'release: would run: make build _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED=%s\n' "$release_version"
     printf 'release: would run: %s\n' "$VERIFY_VERSION"
-    printf 'release: would run: make deb _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED=%s REVISION=%s\n' "$release_version" "$REVISION"
+    printf 'release: would run: make deb _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED=%s REVISION=%s TOPSAILAI_CLI_DIR=\n' "$release_version" "$REVISION"
     printf 'release: would run: dpkg-deb -f <package> Version  (expect %s)\n' "$release_version"
     printf 'release: would run: git tag -a v%s -m release %s\n' "$base_version" "$base_version"
     printf 'release: would run: git push origin v%s\n' "$base_version"
@@ -118,7 +118,16 @@ sh "$VERIFY_VERSION"
 # version disagrees with the stamp, is a release nobody can deploy. The scheme
 # and the expectation are supplied here so the package is 0.x.y-<REVISION>
 # rather than the development form.
-make -C "$PROJECT_ROOT" deb _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED="$release_version" REVISION="$REVISION"
+#
+# TOPSAILAI_CLI_DIR is passed EMPTY on purpose. A plain `make deb` bakes the
+# build host's CLI folder, which is right for a package built for the host that
+# runs it, but a release package is distributed to hosts this build has never
+# seen. Baking one host's folder would ship a site value to every other host; the
+# postinst would then probe it, find no CLI, and fall back with a warning. The
+# empty value is the portable package: every install resolves the folder from the
+# host it lands on. Passing the empty value explicitly is what distinguishes this
+# from an absent one, which would bake the build host.
+make -C "$PROJECT_ROOT" deb _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED="$release_version" REVISION="$REVISION" TOPSAILAI_CLI_DIR=
 
 # The package's own Version field is read back rather than trusted. The packager
 # derives it from VERSION and REVISION, and a mismatch here means the release

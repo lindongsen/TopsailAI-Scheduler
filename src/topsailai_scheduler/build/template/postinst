@@ -155,6 +155,54 @@ case "$1" in
         tmp_unit=$(mktemp "$${TMPDIR:-/tmp}/topsailai_scheduler.service.XXXXXX")
         trap 'rm -f "$${tmp_unit}"' EXIT INT TERM
 
+        # The folder holding the topsailai CLI is read from the configuration file
+        # this package carries, when that file names one. The file is written at
+        # build time by `make deb TOPSAILAI_CLI_DIR=<folder>`, so a host whose CLI
+        # lives outside PATH installs without repeating the folder on the command
+        # line. An empty value means "resolve from the host", which is what a
+        # portable package carries.
+        #
+        # The file is read rather than sourced: it is a data file, and sourcing it
+        # would execute whatever it contains as shell. Only the one assignment is
+        # parsed, and a malformed line is ignored rather than trusted.
+        #
+        # An explicit TOPSAILAI_CLI_DIR in the environment still wins, so an
+        # operator can override a package built for a different host without
+        # rebuilding it. That precedence is the same one the renderer documents.
+        CLI_DIR_CONF="$${SCHEDULER_HOME}/deploy/cli-dir.conf"
+        if [ -z "$${TOPSAILAI_CLI_DIR:-}" ] && [ -f "$${CLI_DIR_CONF}" ]; then
+            packaged_cli_dir=$(sed -n 's/^TOPSAILAI_CLI_DIR=//p' "$${CLI_DIR_CONF}" | head -1)
+            if [ -n "$${packaged_cli_dir}" ]; then
+                # The packaged value is the BUILDER's assertion about one host,
+                # not the operator's assertion about this one, so it is probed
+                # before it is trusted. The renderer deliberately does not probe
+                # an explicit TOPSAILAI_CLI_DIR, because that value is the
+                # operator speaking; a value baked in at build time is a guess
+                # about where the CLI would live, and a guess must be checked.
+                #
+                # Without this probe a package built on a host whose CLI sits in
+                # a source checkout would install on a host whose CLI is a
+                # package, emit a PATH entry naming a folder that does not exist,
+                # and produce a unit that starts and then fails every task with
+                # "topsailai: not found". That is exactly the defect the renderer
+                # was changed to refuse, and a baked value must not reopen it.
+                #
+                # A stale value is not fatal: it falls back to host resolution,
+                # which still fails closed when the host has no CLI either. The
+                # warning names the file so an operator can rebuild the package.
+                if [ -x "$${packaged_cli_dir}/topsailai" ]; then
+                    TOPSAILAI_CLI_DIR="$${packaged_cli_dir}"
+                    export TOPSAILAI_CLI_DIR
+                    echo "topsailai-scheduler: using the packaged CLI folder: $${TOPSAILAI_CLI_DIR}"
+                else
+                    echo "topsailai-scheduler: the packaged CLI folder $${packaged_cli_dir} holds no topsailai" >&2
+                    echo "topsailai-scheduler: resolving the folder from this host instead" >&2
+                    echo "topsailai-scheduler: rebuild the package for this host with:" >&2
+                    echo "topsailai-scheduler:   make deb TOPSAILAI_CLI_DIR=<folder holding topsailai>" >&2
+                fi
+            fi
+        fi
+
         # The renderer resolves the folder holding the topsailai CLI from the
         # host and refuses when it cannot find one, because a PATH entry naming a
         # folder without the CLI produces a unit that starts and then fails every
@@ -169,6 +217,7 @@ case "$1" in
         if ! TOPSAILAI_HOME="$${LIB_HOME}" \
              TOPSAILAI_RUNTIME_HOME="$${RUNTIME_HOME}" \
              TOPSAILAI_BIN_DIR="$${BIN_DIR}" \
+             TOPSAILAI_CLI_DIR="$${TOPSAILAI_CLI_DIR:-}" \
              SCHEDULER_HOME="$${SCHEDULER_HOME}" \
              SCHEDULER_STATE_DIR="$${STATE_DIR}" \
              SCHEDULER_TASKS_ROOT="$${TASKS_ROOT}" \
@@ -178,6 +227,8 @@ case "$1" in
             echo "topsailai-scheduler: the unit could not be rendered; nothing was installed" >&2
             echo "topsailai-scheduler: if the message above names the topsailai CLI, pass" >&2
             echo "topsailai-scheduler:   TOPSAILAI_CLI_DIR=<folder holding topsailai> dpkg -i <package>" >&2
+            echo "topsailai-scheduler: or rebuild the package with that value baked in:" >&2
+            echo "topsailai-scheduler:   make deb TOPSAILAI_CLI_DIR=<folder holding topsailai>" >&2
             echo "topsailai-scheduler: then finish with: dpkg --configure -a" >&2
             exit 1
         fi

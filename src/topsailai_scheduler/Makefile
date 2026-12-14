@@ -86,6 +86,44 @@ RELEASE_ARCHIVE_ROOT ?= /opt/artifacts
 # operator reads from `dpkg -l`.
 ARCHIVE_PROJECT ?= topsailai-scheduler
 
+# TOPSAILAI_CLI_DIR is the folder holding the topsailai CLI the provider invokes
+# by name, baked into the package so an install on this host does not have to
+# repeat it on the command line.
+#
+# The default is the folder resolved from the BUILD host, so a plain `make deb`
+# produces a package that installs on this host with no variable at all. That is
+# the common case: the host that builds the package is the host that runs it.
+#
+# A command-line value wins, including an empty one:
+#
+#   make deb TOPSAILAI_CLI_DIR=/some/folder/bin   # bake that folder
+#   make deb TOPSAILAI_CLI_DIR=                   # portable package
+#
+# The empty command-line form is the portable package: it carries no folder, so
+# every install resolves from the host it lands on. `$(origin ...)` is what tells
+# the two cases apart, because `?=` cannot: a command-line assignment defines the
+# variable even when its value is empty, while an absent one leaves the Makefile's
+# own definition in place.
+#
+# The value is a SITE value: it names one host's folder. It is therefore never
+# committed. The repository ships build/template/cli-dir.conf with an empty value,
+# and this variable only fills it in for the package being built.
+#
+# Baking a site value is safe on another host because the postinst probes it: a
+# folder that holds no topsailai falls back to host resolution and warns, so a
+# package built here still installs correctly on a host whose CLI lives elsewhere.
+TOPSAILAI_CLI_DIR ?=
+# CLI_DIR_FROM_COMMAND_LINE is 1 when the caller named the value, including an
+# empty one. It decides whether the recipe bakes the given value or resolves the
+# folder from the build host.
+CLI_DIR_FROM_COMMAND_LINE := $(if $(filter command line,$(origin TOPSAILAI_CLI_DIR)),1,0)
+# CLI_DIR_CONF is the rendered configuration file the package carries. It is
+# generated rather than tracked, because its content is either empty (portable)
+# or a site value (this host). It lives beside build.yaml so the packager's
+# non-src mapping can name one fixed path, and it is gitignored so a site value
+# cannot be committed by accident.
+CLI_DIR_CONF ?= build/cli-dir.conf
+
 # The version scheme a development build must use. Locked with `override` on
 # purpose: `make build VERSION_SCHEME=semver-release` must not turn a development
 # build into a release. The release path is `make release` and nothing else, so
@@ -323,8 +361,36 @@ release-dry-run:
 # REVISION is exported because the packager reads it from the environment
 # rather than from an argument.
 #
+# The CLI folder is written into the package before the packager runs, because
+# the packager copies files rather than rendering them: its non-src mapping names
+# one fixed source path, and a missing source is a hard error. The file is
+# generated from the template on every build, so a package built without the
+# parameter carries the empty value and stays portable, while a package built
+# with it carries the answer and installs without repeating it.
+#
+# The value is validated here rather than in the postinst, because a relative
+# path in a unit resolves against systemd's own working directory and silently
+# points somewhere unrelated. Failing at build time names the mistake while the
+# operator is still looking at the command they typed.
+#
 # The recipe contains no `$(MAKE)`, so `make -n deb` is a real dry run.
 deb: build
+	@set -e; \
+	if [ "$(CLI_DIR_FROM_COMMAND_LINE)" = "1" ]; then \
+		cli_dir="$(TOPSAILAI_CLI_DIR)"; \
+	else \
+		cli_dir=$$(sh $(PROJECT_HOME)/deploy/render-unit.sh --print-cli-dir); \
+	fi; \
+	if [ -n "$$cli_dir" ]; then \
+		case "$$cli_dir" in \
+			/*) ;; \
+			*) echo "deb: TOPSAILAI_CLI_DIR must be an absolute path, got: $$cli_dir" >&2; \
+			   exit 1 ;; \
+		esac; \
+	fi; \
+	sed -e "s|^TOPSAILAI_CLI_DIR=.*|TOPSAILAI_CLI_DIR=$$cli_dir|" \
+		$(PROJECT_HOME)/build/template/cli-dir.conf > $(PROJECT_HOME)/$(CLI_DIR_CONF); \
+	echo "deb: packaged TOPSAILAI_CLI_DIR=$${cli_dir:-<resolve from the host>}"
 	@mkdir -p $(DEB_OUTPUT_DIR)
 	REVISION=$(REVISION) $(DEV_TOOLS) deb-build-cython-py3 \
 		-p $(PROJECT_HOME) \
