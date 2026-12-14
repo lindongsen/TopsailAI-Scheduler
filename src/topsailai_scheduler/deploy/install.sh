@@ -266,9 +266,24 @@ ensure_dir "$socket_dir"
 #
 # A path this script just created is skipped: it exists by construction, and in a
 # dry run it is reported as "would create" rather than treated as missing.
+#
+# A leading `-` is systemd's own marker for "grant this path when it exists,
+# ignore it when it does not", so it is stripped before the existence test. The
+# template uses it for the paths the daily task needs rather than the scheduler
+# binary, which a host may legitimately not have yet. Stripping it here keeps
+# this check testing the path systemd will actually bind-mount instead of
+# testing a literal string starting with a dash, which never exists.
+#
+# The work repository is still refused when it is missing, and that is
+# deliberate: the prefix covers a host where the daily task has no repository
+# yet, not an operator who named a path that should be there. The refusal below
+# is what makes a typo in SCHEDULER_WORK_REPO visible at install time.
 rw_paths=$(sed -n 's/^ReadWritePaths=//p' "$tmp_unit")
 missing=0
 for path in $rw_paths; do
+    case $path in
+        -*) path=${path#-} ;;
+    esac
     case $path in
         "$bin_dir"|"$scheduler_home"|"$state_dir"|"$tasks_root"|"$socket_dir"|"$run_root") continue ;;
         "$bin_dir"/*|"$scheduler_home"/*|"$state_dir"/*|"$tasks_root"/*|"$socket_dir"/*|"$run_root"/*) continue ;;

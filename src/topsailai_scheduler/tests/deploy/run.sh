@@ -304,6 +304,76 @@ check_install_refuses_a_missing_work_repo() {
         "the refusal names the override that fixes it"
 }
 
+# check_postinst_refuses_a_shadowing_etc_unit verifies the /etc precedence guard.
+#
+# A unit in /etc/systemd/system wins over the one a package installs into
+# /lib/systemd/system, so installing while one is present produces a package
+# whose unit is never used while dpkg exits 0. That is a success report for a
+# change that did not happen, which is the failure this project refuses
+# everywhere else, so the postinst refuses instead.
+#
+# The template is rendered here the way the packager renders it: the `$${name}`
+# escapes become `${name}` and the four parameters are substituted. The systemd
+# directories are redirected into the scratch folder, so the suite never touches
+# /etc or /lib on the host it runs on.
+check_postinst_refuses_a_shadowing_etc_unit() {
+    printf '\n[postinst refuses a shadowing /etc unit]\n'
+
+    postinst="${WORK}/postinst.sh"
+    sed -e 's/\$\${/${/g' \
+        -e "s|\${lib_home}|${WORK}/libhome|" \
+        -e "s|\${bin_dir}|${WORK}/bin|" \
+        -e "s|\${scheduler_home}|${WORK}/sched|" \
+        -e "s|\${unit_name}|topsailai_scheduler|" \
+        -e "s|/etc/systemd/system|${WORK}/etc|" \
+        -e "s|/lib/systemd/system|${WORK}/lib|" \
+        "${PROJECT_ROOT}/build/template/postinst" >"${postinst}"
+
+    sh -n "${postinst}" 2>"${WORK}/err"
+    assert_exit 0 "$?" "the rendered postinst parses"
+
+    # A stub renderer, so the case is about the /etc guard rather than about the
+    # CLI lookup. The real renderer is exercised by the cases above.
+    mkdir -p "${WORK}/sched/deploy" "${WORK}/etc" "${WORK}/lib"
+    printf '#!/bin/sh\necho "[Unit]"\necho "Description=stub"\n' \
+        >"${WORK}/sched/deploy/render-unit.sh"
+    chmod 0755 "${WORK}/sched/deploy/render-unit.sh"
+
+    # A shadowing unit is present and the operator did not opt in: the install is
+    # refused, nothing is written, and the refusal names both ways forward.
+    : >"${WORK}/etc/topsailai_scheduler.service"
+    env -u SCHEDULER_ALLOW_ETC_UNIT sh "${postinst}" configure \
+        >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 1 "$?" "a shadowing /etc unit is refused"
+    assert_equals "0" "$(wc -c <"${WORK}/out" | tr -d ' ')" \
+        "the refusal writes nothing to stdout"
+    assert_contains "$(cat "${WORK}/err")" "SCHEDULER_ALLOW_ETC_UNIT" \
+        "the refusal names the opt-in that overrides it"
+    assert_equals "no" \
+        "$([ -e "${WORK}/lib/topsailai_scheduler.service" ] && echo yes || echo no)" \
+        "the refusal installs no unit"
+
+    # The same host with the opt-in set: the install proceeds and says loudly
+    # that the packaged unit will not be the one in use.
+    SCHEDULER_ALLOW_ETC_UNIT=1 sh "${postinst}" configure \
+        >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "the opt-in lets the install proceed"
+    assert_contains "$(cat "${WORK}/err")" "will NOT be used" \
+        "the opt-in still reports that the packaged unit is inert"
+
+    # No shadowing unit: the install is silent about precedence and installs.
+    rm -f "${WORK}/etc/topsailai_scheduler.service" \
+        "${WORK}/lib/topsailai_scheduler.service"
+    env -u SCHEDULER_ALLOW_ETC_UNIT sh "${postinst}" configure \
+        >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a host without a shadowing unit installs"
+    assert_equals "yes" \
+        "$([ -e "${WORK}/lib/topsailai_scheduler.service" ] && echo yes || echo no)" \
+        "the unit is installed into the package directory"
+    assert_equals "" "$(cat "${WORK}/err")" \
+        "a host without a shadowing unit is not warned"
+}
+
 main() {
     printf 'deploy path resolution tests\n'
     printf 'project: %s\n' "${PROJECT_ROOT}"
@@ -316,6 +386,7 @@ main() {
     check_relative_values_are_refused
     check_install_agrees_with_the_renderer
     check_install_refuses_a_missing_work_repo
+    check_postinst_refuses_a_shadowing_etc_unit
 
     summary
 }

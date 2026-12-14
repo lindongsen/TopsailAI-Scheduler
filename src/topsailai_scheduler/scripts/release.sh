@@ -89,6 +89,8 @@ if [ "$DRY_RUN" = "1" ]; then
     printf 'release: would run: make clean\n'
     printf 'release: would run: make build _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED=%s\n' "$release_version"
     printf 'release: would run: %s\n' "$VERIFY_VERSION"
+    printf 'release: would run: make deb _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED=%s REVISION=%s\n' "$release_version" "$REVISION"
+    printf 'release: would run: dpkg-deb -f <package> Version  (expect %s)\n' "$release_version"
     printf 'release: would run: git tag -a v%s -m release %s\n' "$base_version" "$base_version"
     printf 'release: would run: git push origin v%s\n' "$base_version"
     printf 'release: would run: git ls-remote --tags origin refs/tags/v%s^{}\n' "$base_version"
@@ -110,6 +112,25 @@ make -C "$PROJECT_ROOT" build _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED="
 # release and a release whose artifact disagrees with its own stamp cannot be
 # rolled back to a single pair.
 sh "$VERIFY_VERSION"
+
+# The package is built and verified before the tag, for the same reason the
+# binary is: a tag that names a release with no package, or with a package whose
+# version disagrees with the stamp, is a release nobody can deploy. The scheme
+# and the expectation are supplied here so the package is 0.x.y-<REVISION>
+# rather than the development form.
+make -C "$PROJECT_ROOT" deb _RELEASE_SCHEME=semver-release _RELEASE_EXPECTED="$release_version" REVISION="$REVISION"
+
+# The package's own Version field is read back rather than trusted. The packager
+# derives it from VERSION and REVISION, and a mismatch here means the release
+# would publish a package that `dpkg -l` reports as something else.
+package=$(ls "$PROJECT_ROOT"/build/output/*.deb 2>/dev/null | head -1)
+[ -n "$package" ] || fail "no package was produced in build/output"
+package_version=$(dpkg-deb -f "$package" Version 2>/dev/null)
+[ -n "$package_version" ] || fail "cannot read Version from $package"
+if [ "$package_version" != "$release_version" ]; then
+    fail "package $package reports Version $package_version, not $release_version"
+fi
+printf 'release: package %s reports Version %s\n' "$(basename "$package")" "$package_version"
 
 # Annotated, not lightweight: the release record then survives independently of
 # the commit.

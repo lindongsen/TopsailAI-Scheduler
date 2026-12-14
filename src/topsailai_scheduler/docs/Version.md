@@ -16,12 +16,22 @@ here, and where the scheduler differs because it ships a different artifact.
 
 ## What the scheduler ships
 
-The scheduler is a Go binary deployed as a systemd unit. It produces no `.deb`
-and no container image. The Debian-packaging half of the shared contract — a
-`0.x.y-<REVISION>` package version — therefore has no artifact to describe and is
-not implemented. The version-identity half does apply, because a running binary
-that cannot state which commit it came from is the defect this contract exists to
-prevent.
+The scheduler is a Go binary deployed as a systemd unit, and it ships that unit
+inside a Debian package. The package version follows the shared contract's
+`0.x.y-<REVISION>` form, so a release produces both a `v0.x.y` tag and a package
+whose `Version` field names the same product version with its revision. It
+produces no container image.
+
+The package does not carry a pre-rendered unit. A unit holds machine-specific
+paths, so a file rendered on the build host names the build host's folders. The
+package ships the renderer and its template, and the postinst renders the unit on
+the target host, which is why a package install and a manual install cannot
+produce different units. `docs/Deployment.md` records the install layout and the
+`/etc` precedence rule.
+
+The version-identity half of the contract applies to the binary itself, because a
+running binary that cannot state which commit it came from is the defect this
+contract exists to prevent.
 
 Measured 2026-12-12: the live service ran a binary built from commit `3c50eb7`
 with `vcs.modified=true` while `HEAD` was `be84bc5`. The running code was not in

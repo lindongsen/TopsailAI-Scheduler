@@ -1,0 +1,56 @@
+#!/bin/sh
+#
+# Pre-remove for topsailai-scheduler.
+#
+# The service is stopped and disabled before dpkg deletes the binary, because a
+# unit whose ExecStart has been removed keeps restarting and fails forever. The
+# unit file itself is removed here rather than in postrm for the same reason: it
+# names a binary that is about to disappear, and a unit left behind after a
+# purge is a service that looks installed and cannot start.
+#
+# The scheduler's own folder is NOT removed. It holds the task tree and the
+# state, which are operator content rather than package content: a package that
+# deleted them on removal would destroy the task history of the host it was
+# uninstalled from. `dpkg -P` removes the files it shipped; the folders it
+# created stay, and the operator decides what to do with them.
+#
+# Shell variables are written as $${name} because this file is rendered by
+# Python's string.Template; see the note in the postinst template.
+set -e
+
+UNIT_NAME='${unit_name}'
+
+ETC_UNIT="/etc/systemd/system/$${UNIT_NAME}.service"
+LIB_UNIT="/lib/systemd/system/$${UNIT_NAME}.service"
+
+case "$1" in
+    # called when:
+    #   debian: upgrade and remove
+    #   centos: remove only
+    remove|upgrade|0)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop "$${UNIT_NAME}" 2>/dev/null || true
+            systemctl disable "$${UNIT_NAME}" 2>/dev/null || true
+        fi
+
+        # Only the unit this package installed is removed. A unit in
+        # /etc/systemd/system belongs to the operator: it takes precedence over
+        # the packaged one, so this package never installed over it, and
+        # deleting it here would discard a configuration the package does not
+        # own. The reason is printed rather than the removal being skipped
+        # silently.
+        if [ -f "$${LIB_UNIT}" ]; then
+            rm -f "$${LIB_UNIT}"
+            echo "topsailai-scheduler: removed $${LIB_UNIT}"
+        fi
+        if [ -e "$${ETC_UNIT}" ]; then
+            echo "topsailai-scheduler: kept $${ETC_UNIT}: it is not a unit this package installed"
+        fi
+
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+    ;;
+esac
+
+exit 0

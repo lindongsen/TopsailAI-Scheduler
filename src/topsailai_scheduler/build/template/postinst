@@ -1,0 +1,207 @@
+#!/bin/sh
+#
+# Post-install for topsailai-scheduler.
+#
+# What happens here, and why each step belongs to the package rather than to the
+# operator:
+#
+#   1. The directories the unit names in ReadWritePaths are created, because
+#      systemd refuses to start a unit whose ReadWritePaths names a missing path.
+#      Measured 2026-12-14 on systemd 245: the unit failed with
+#      `status=226/NAMESPACE` and `Failed to set up mount namespacing:
+#      /run/systemd/unit-root/...: No such file or directory`. A package that
+#      installed the unit without these directories would install a service that
+#      cannot start, and the operator would see a restart loop rather than a
+#      missing directory.
+#
+#   2. The unit is rendered on THIS host. A unit carries machine-specific paths,
+#      so a file rendered on the build host names the build host's folders. The
+#      package therefore ships the renderer and its template, and this script
+#      runs the same renderer an operator runs by hand, so a package install and
+#      a manual install cannot produce different units.
+#
+#   3. The unit is installed to /lib/systemd/system, which is where a
+#      package-owned unit belongs. A unit in /etc/systemd/system takes precedence
+#      over /lib, so a stale one there makes this package's unit inert while dpkg
+#      still exits 0. That file may be an operator's hand-tuned deployment, so it
+#      is never deleted, and the install is refused rather than reported as
+#      successful; see the check below for the exact behaviour and the opt-in.
+#
+#   4. The service is enabled but not started. Starting is a deployment decision,
+#      not an installation one: an operator installing on a standby host must be
+#      able to install without taking over the role.
+#
+# Shell variables are written as $${name} because this file is rendered by
+# Python's string.Template: a bare ${name} would be substituted by the packager
+# when the name happens to match a parameter, and would silently become a literal
+# value instead of a shell expansion.
+set -e
+
+LIB_HOME='${lib_home}'
+BIN_DIR='${bin_dir}'
+SCHEDULER_HOME='${scheduler_home}'
+UNIT_NAME='${unit_name}'
+
+ETC_UNIT="/etc/systemd/system/$${UNIT_NAME}.service"
+LIB_UNIT="/lib/systemd/system/$${UNIT_NAME}.service"
+RENDERER="$${SCHEDULER_HOME}/deploy/render-unit.sh"
+
+# resolve_home prints the runtime home the product itself would resolve, in the
+# product's own order: an explicit TOPSAILAI_RUNTIME_HOME, then TOPSAILAI_HOME,
+# then $HOME/.topsailai, then /topsailai. A postinst that guessed a different
+# order would create directories the daemon never writes.
+resolve_home() {
+    if [ -n "$${TOPSAILAI_RUNTIME_HOME}" ]; then
+        printf '%s' "$${TOPSAILAI_RUNTIME_HOME}"
+        return 0
+    fi
+    if [ -n "$${TOPSAILAI_HOME}" ]; then
+        printf '%s' "$${TOPSAILAI_HOME}"
+        return 0
+    fi
+    if [ -n "$${HOME}" ]; then
+        printf '%s/.topsailai' "$${HOME}"
+        return 0
+    fi
+    printf '%s' '/topsailai'
+}
+
+case "$1" in
+    configure)
+        # A unit in /etc/systemd/system wins over the one this package installs,
+        # so installing while one is present produces a package whose unit is
+        # inert while dpkg exits 0. That is the failure mode this project refuses
+        # everywhere else: a command that reports success and changes nothing.
+        #
+        # The check runs first, before any directory is created or any file is
+        # written, so a refusal leaves the host exactly as it was.
+        #
+        # The file is never deleted. It may be an operator's hand-tuned
+        # deployment, and a package must not destroy a configuration it did not
+        # create. So the install is refused instead, and the operator chooses:
+        # remove the /etc unit, or opt in to keeping it.
+        #
+        # The opt-in exists because keeping the /etc unit is a legitimate choice
+        # on a host whose unit was tuned by hand. It is explicit rather than
+        # default so that the inert-package outcome is never reached by accident.
+        if [ -e "$${ETC_UNIT}" ]; then
+            if [ "$${SCHEDULER_ALLOW_ETC_UNIT:-}" = "1" ]; then
+                echo "topsailai-scheduler: WARNING: $${ETC_UNIT} exists and takes precedence" >&2
+                echo "topsailai-scheduler: WARNING: the unit installed by this package will NOT be used" >&2
+                echo "topsailai-scheduler: WARNING: continuing because SCHEDULER_ALLOW_ETC_UNIT=1" >&2
+            else
+                echo "topsailai-scheduler: refusing to install: $${ETC_UNIT} exists and takes precedence" >&2
+                echo "topsailai-scheduler: the unit this package installs would never be used, so" >&2
+                echo "topsailai-scheduler: installing it would report success and change nothing" >&2
+                echo "topsailai-scheduler: nothing was installed; choose one:" >&2
+                echo "topsailai-scheduler:   keep the packaged unit:" >&2
+                echo "topsailai-scheduler:     cp $${ETC_UNIT} $${ETC_UNIT}.bak" >&2
+                echo "topsailai-scheduler:     rm $${ETC_UNIT}" >&2
+                echo "topsailai-scheduler:     dpkg --configure -a" >&2
+                echo "topsailai-scheduler:   keep the existing unit:" >&2
+                echo "topsailai-scheduler:     SCHEDULER_ALLOW_ETC_UNIT=1 dpkg --configure -a" >&2
+                exit 1
+            fi
+        fi
+
+        # The executable directory is created rather than assumed: dpkg creates
+        # the parent of a file it unpacks, but the unit's ExecStart and PATH both
+        # name this directory, so its absence must not depend on whether some
+        # other package happened to create it first.
+        mkdir -p "$${BIN_DIR}"
+        mkdir -p "$${SCHEDULER_HOME}"
+
+        # The renderer must be present before it is run. It is shipped by this
+        # package, so a missing one means the package is broken rather than the
+        # host, and saying so is more useful than a shell "not found".
+        if [ ! -f "$${RENDERER}" ]; then
+            echo "topsailai-scheduler: renderer not found: $${RENDERER}" >&2
+            echo "topsailai-scheduler: the package is incomplete; reinstall it" >&2
+            exit 1
+        fi
+
+        # The runtime home is where the product keeps operator content, and it is
+        # not the install root. The tasks folder follows it, so the directories
+        # created here and the paths the renderer emits come from one resolution
+        # order rather than two.
+        RUNTIME_HOME=$(resolve_home)
+
+        # The tasks folder follows the runtime home, not the install root. The
+        # two are different facts: the executable is installed under /topsailai
+        # while the product keeps operator content under $HOME/.topsailai.
+        # Measured 2026-12-14: the deployed unit names
+        # /root/.topsailai/scheduler/tasks, while deriving the folder from the
+        # install root would name /topsailai/scheduler/tasks, which holds no
+        # task. This script passes SCHEDULER_TASKS_ROOT to the renderer
+        # explicitly, so the renderer's own SCHEDULER_HOME branch never decides
+        # this value and the two cannot disagree.
+        TASKS_ROOT="$${SCHEDULER_TASKS_ROOT:-$${RUNTIME_HOME}/scheduler/tasks}"
+        STATE_DIR="$${SCHEDULER_STATE_DIR:-$${SCHEDULER_HOME}/state}"
+        SOCKET_DIR="$${SCHEDULER_SOCKET_DIR:-$${HOME:-/root}/.topsailai}"
+        RUN_ROOT="$${SCHEDULER_RUN_ROOT:-$(dirname -- "$${TASKS_ROOT}")}"
+
+        # These are the paths the unit grants write access to and that this
+        # package owns. They are created empty: the daemon populates them, and a
+        # package that pre-filled them would ship one host's task history to
+        # every host.
+        mkdir -p "$${STATE_DIR}"
+        mkdir -p "$${TASKS_ROOT}"
+        mkdir -p "$${SOCKET_DIR}"
+        mkdir -p "$${RUN_ROOT}"
+
+        # The unit is rendered into a temporary file first. Rendering is the step
+        # that can fail on a bad value, and failing before the unit is installed
+        # leaves the host with no half-written unit.
+        tmp_unit=$(mktemp "$${TMPDIR:-/tmp}/topsailai_scheduler.service.XXXXXX")
+        trap 'rm -f "$${tmp_unit}"' EXIT INT TERM
+
+        # The renderer resolves the folder holding the topsailai CLI from the
+        # host and refuses when it cannot find one, because a PATH entry naming a
+        # folder without the CLI produces a unit that starts and then fails every
+        # task. That refusal is deliberate and is passed through unchanged: an
+        # install-time failure is the only one an operator can act on.
+        #
+        # Measured 2026-12-14: this host runs the CLI from a source checkout at
+        # /TopsailAI/src/topsailai/bin, which is not on dpkg's PATH, so the
+        # renderer refuses here unless TOPSAILAI_CLI_DIR is passed. gd-dev
+        # installs the CLI as a package at /usr/local/bin/topsailai, which the
+        # PATH lookup finds without any help.
+        if ! TOPSAILAI_HOME="$${LIB_HOME}" \
+             TOPSAILAI_RUNTIME_HOME="$${RUNTIME_HOME}" \
+             TOPSAILAI_BIN_DIR="$${BIN_DIR}" \
+             SCHEDULER_HOME="$${SCHEDULER_HOME}" \
+             SCHEDULER_STATE_DIR="$${STATE_DIR}" \
+             SCHEDULER_TASKS_ROOT="$${TASKS_ROOT}" \
+             SCHEDULER_SOCKET_DIR="$${SOCKET_DIR}" \
+             SCHEDULER_RUN_ROOT="$${RUN_ROOT}" \
+             sh "$${RENDERER}" > "$${tmp_unit}"; then
+            echo "topsailai-scheduler: the unit could not be rendered; nothing was installed" >&2
+            echo "topsailai-scheduler: if the message above names the topsailai CLI, pass" >&2
+            echo "topsailai-scheduler:   TOPSAILAI_CLI_DIR=<folder holding topsailai> dpkg -i <package>" >&2
+            echo "topsailai-scheduler: then finish with: dpkg --configure -a" >&2
+            exit 1
+        fi
+
+        install -m 0644 "$${tmp_unit}" "$${LIB_UNIT}"
+        echo "topsailai-scheduler: installed $${LIB_UNIT}"
+
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            systemctl enable "$${UNIT_NAME}" || true
+        else
+            echo "topsailai-scheduler: systemctl not found; the unit is installed but not enabled" >&2
+        fi
+    ;;
+
+    abort-upgrade|abort-remove|abort-deconfigure)
+        # Nothing to undo: this script only creates directories and installs a
+        # unit, and dpkg restores the previous unit itself on an abort.
+    ;;
+
+    *)
+        echo "topsailai-scheduler: postinst called with unknown argument: $1" >&2
+        exit 1
+    ;;
+esac
+
+exit 0

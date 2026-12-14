@@ -28,7 +28,7 @@ one folder per component, both under the product's install root.
 |---|---|---|
 | Binary | `{TOPSAILAI_HOME}/bin/topsailai_scheduler` | The product keeps every executable in one directory, and it sits outside every git checkout, so `make clean` cannot delete the unit's `ExecStart` target. |
 | Provider | `{SCHEDULER_HOME}/providers/scheduler-provider-topsailai/bin/` | The unit names it by absolute path and `run` exits without it. It belongs to the scheduler, so it lives in the scheduler's folder. |
-| Unit | `/etc/systemd/system/topsailai_scheduler.service` | systemd's own directory. |
+| Unit | `/lib/systemd/system/topsailai_scheduler.service` | Where a package-owned unit belongs. A unit in `/etc/systemd/system` takes precedence over this one; see [The /etc unit takes precedence](#the-etc-unit-takes-precedence). |
 | Tasks | `{TOPSAILAI_RUNTIME_HOME}/scheduler/tasks` | Operator content, outside the code tree, under the runtime home rather than the install root. |
 | State | `{SCHEDULER_HOME}/state` | Holds the control socket, so it must be writable under `ProtectSystem=strict`. |
 | Skills | none | The scheduler ships no skill. Nothing is installed under the skills directory. |
@@ -102,6 +102,65 @@ repository or reflection folder lives elsewhere needs no source edit:
 
 An explicit value always wins, so a caller that passes all six variables keeps
 working unchanged.
+
+## Install from a Debian package
+
+`make deb` produces a package an operator installs with `dpkg -i`. It is the
+deployment path for a host that should not carry a git checkout, and it installs
+the same binary, provider and unit that `make install` does.
+
+```bash
+make build          # the package carries the compiled binary
+make deb            # writes build/output/topsailai-scheduler-<version>.deb
+make deb-inspect    # print the control fields and the file list, install nothing
+```
+
+The package does **not** carry a pre-rendered unit. A unit holds machine-specific
+paths, so a file rendered on the build host names the build host's folders. The
+package ships `deploy/render-unit.sh` and its template, and the postinst runs the
+same renderer an operator runs by hand. A package install and a manual install
+therefore cannot produce different units.
+
+The postinst creates the directories the unit names in `ReadWritePaths`, renders
+the unit, installs it to `/lib/systemd/system`, and enables the service without
+starting it. Starting is a deployment decision: an operator installing on a
+standby host must be able to install without taking over the role.
+
+The renderer resolves the folder holding the `topsailai` CLI from the host and
+refuses when it cannot find one, so a host whose CLI is not on dpkg's `PATH` needs
+the value passed explicitly:
+
+```bash
+TOPSAILAI_CLI_DIR=/path/holding/topsailai dpkg -i topsailai-scheduler-<version>.deb
+```
+
+### The /etc unit takes precedence
+
+systemd reads `/etc/systemd/system` before `/lib/systemd/system`, so a unit in
+`/etc` wins over the one this package installs. Installing while one is present
+would produce a package whose unit is never used while `dpkg` exits 0, which is a
+success report for a change that did not happen.
+
+The postinst therefore refuses, before it creates a directory or writes a file,
+and names both ways forward:
+
+```bash
+# keep the packaged unit
+cp /etc/systemd/system/topsailai_scheduler.service /etc/systemd/system/topsailai_scheduler.service.bak
+rm /etc/systemd/system/topsailai_scheduler.service
+dpkg --configure -a
+
+# keep the existing unit
+SCHEDULER_ALLOW_ETC_UNIT=1 dpkg --configure -a
+```
+
+The file is never deleted by the package. It may be an operator's hand-tuned
+deployment, and a package must not destroy a configuration it did not create. The
+opt-in exists because keeping it is a legitimate choice; it is explicit rather
+than default so the inert-package outcome is never reached by accident.
+
+`prerm` removes only the unit this package installed and leaves the `/etc` one in
+place, for the same reason.
 
 ### The tasks folder follows the runtime home, not the install root
 

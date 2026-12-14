@@ -4,3 +4,12 @@
 # would also match providers/mock/bin/ and providers/scheduler-provider-topsailai/bin/,
 # which hold provider executables that are tracked in the repository.
 /bin/
+
+# The Debian package output produced by `make deb`.
+#
+# It is scratch space: `make clean` deletes it and the next build overwrites what
+# it held. The archive under RELEASE_ARCHIVE_ROOT is the record that survives.
+#
+# Anchored to the project root for the same reason as /bin/ above: a bare
+# `output/` would also match a provider's own output folder.
+/build/output/

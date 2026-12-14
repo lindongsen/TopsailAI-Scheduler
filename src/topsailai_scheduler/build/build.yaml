@@ -1,0 +1,81 @@
+# Debian packaging for topsailai-scheduler.
+#
+# Build from the repository root:
+#   dev-tools deb-build-cython-py3 -p src/topsailai_scheduler -o <output-dir>
+# or through the Makefile target:
+#   make deb
+#
+# The package carries a compiled Go binary, so there is no `src` section and no
+# `version_file`: the packager's Cython path is never entered, and every file is
+# copied through `non-src`. The version comes from the VERSION file in the
+# project folder the packager is pointed at with `-p`, which is a relative
+# symlink to the real file at the repository root. One fact, one file.
+#
+# `version_scheme: semver-dev` selects the contract form: the product version is
+# read from VERSION and the build stamp is derived from the commit, producing
+# 0.x.y-0.dev<YYYYMMDDHHMMSS>.<short-commit>. The packager's default is the
+# legacy bare-timestamp scheme, which is kept for unrelated projects, so the
+# scheme must be declared here rather than assumed. A release overrides it with
+# `-s semver-release` and a REVISION environment variable, which is what
+# scripts/release.sh does.
+#
+# The install prefix is declared once, as a YAML anchor, so the binary path, the
+# unit path and the postinst cannot drift apart. It is `/topsailai` because that
+# is the product's own install root: the core repository documents
+# `{TOPSAILAI_HOME}/bin` as the place an operator-installed executable lives, and
+# `/topsailai` is the last fallback of that same home resolution. Installing into
+# `src/topsailai_scheduler/bin` instead would put a package-owned binary inside a
+# git working tree, where `make clean` deletes it and `git status` reports it as
+# a foreign file.
+#
+# The systemd unit is NOT shipped as a pre-rendered file. A unit carries
+# machine-specific paths, and a file rendered on the build host names the build
+# host's folders. The package therefore ships the renderer and its template, and
+# the postinst renders the unit on the target host. That is also why the deploy
+# folder is installed: the postinst calls the same renderer an operator calls by
+# hand, so a package install and a manual install cannot produce different units.
+#
+# The unit lands in /lib/systemd/system, which is where a package-owned unit
+# belongs. A unit in /etc/systemd/system takes precedence over /lib, so the
+# postinst refuses to leave a stale /etc unit in place silently; see the
+# postinst for the exact behaviour and the reason it warns rather than deletes.
+topsailai-scheduler:
+  version_scheme: 'semver-dev'
+  non-src:
+    # The compiled Go binary. bin/ is gitignored in this repository, so the
+    # binary must be built before packaging.
+    'bin/topsailai_scheduler': '/topsailai/bin/topsailai_scheduler'
+    # The provider the unit names by absolute path. `run` exits without it, so a
+    # package that omitted it would install a unit that cannot start.
+    'providers/scheduler-provider-topsailai/bin/scheduler-provider-topsailai': '/topsailai/scheduler/providers/scheduler-provider-topsailai/bin/scheduler-provider-topsailai'
+    'providers/scheduler-provider-topsailai/README.md': '/topsailai/scheduler/providers/scheduler-provider-topsailai/README.md'
+    # The unit's Documentation= line points here, so the document has to exist or
+    # the reference is dead.
+    'README.md': '/topsailai/scheduler/README.md'
+    # The renderer and its template. The postinst runs render-unit.sh from this
+    # folder, so the unit a package installs is produced by the same code an
+    # operator runs by hand.
+    'deploy/render-unit.sh': '/topsailai/scheduler/deploy/render-unit.sh'
+    'deploy/topsailai_scheduler.service.in': '/topsailai/scheduler/deploy/topsailai_scheduler.service.in'
+  control:
+    template: 'build/template/control'
+    params:
+      # The scheduler invokes the topsailai CLI by name, but that CLI is not a
+      # package on every host: measured 2026-12-14, this host runs it from a
+      # source checkout at /TopsailAI/src/topsailai/bin while gd-dev installs it
+      # as the `topsailai` package. A hard dependency would therefore refuse to
+      # install on a host that works, so the dependency is left empty and the
+      # postinst resolves the CLI folder from the host instead, refusing when it
+      # cannot find one.
+      depends: ''
+  postinst:
+    template: 'build/template/postinst'
+    params:
+      lib_home: '/topsailai'
+      bin_dir: '/topsailai/bin'
+      scheduler_home: '/topsailai/scheduler'
+      unit_name: 'topsailai_scheduler'
+  prerm:
+    template: 'build/template/prerm'
+    params:
+      unit_name: 'topsailai_scheduler'

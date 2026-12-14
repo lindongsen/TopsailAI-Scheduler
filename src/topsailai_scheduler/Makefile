@@ -18,13 +18,20 @@
 #   explicit command, because one entry point is the only way two people cannot
 #   release one version with different revisions.
 #
-# The scheduler ships no deb and no image: it deploys as a systemd unit. The
-# unit's ExecStart is the installed binary in the product's executable directory,
-# not the build output in bin/, because a binary inside a git checkout is deleted
-# by `make clean` and then the unit cannot start. `make install` copies the build
-# output there. The artifact that states what a build is remains the build stamp
-# beside the binary, bin/topsailai_scheduler.version, which is the analogue of a
-# deb's Version field.
+# The scheduler deploys as a systemd unit, and it ships that unit inside a Debian
+# package. The unit's ExecStart is the installed binary in the product's
+# executable directory, not the build output in bin/, because a binary inside a
+# git checkout is deleted by `make clean` and then the unit cannot start.
+# `make install` copies the build output there for a development host; `make deb`
+# produces the package an operator installs with `dpkg -i`. The artifact that
+# states what a build is remains the build stamp beside the binary,
+# bin/topsailai_scheduler.version, which is the analogue of a deb's Version field.
+#
+# The package does NOT ship a pre-rendered unit. A unit carries machine-specific
+# paths, so a file rendered on the build host names the build host's folders. The
+# package ships the renderer and its template, and the postinst renders the unit
+# on the target host, which is why a package install and a manual install cannot
+# produce different units.
 
 # GO is overridable so a specific toolchain can be selected without editing.
 GO ?= go
@@ -57,6 +64,27 @@ RELEASE_SH := scripts/release.sh
 # changes. It is not a build number, not a release counter, and it is not stored
 # in VERSION or encoded in the tag name. State it only when it differs from 1.
 REVISION ?= 1
+
+# Debian packaging inputs.
+#
+# DEV_TOOLS is the packaging toolchain. It is a path rather than a bare command
+# name because the tool is not on a default PATH on every host, and a build that
+# silently used a different copy would produce a package nobody can reproduce.
+DEV_TOOLS ?= /usr/local/sbin/dev-tools
+# DEB_OUTPUT_DIR is scratch space: `make clean` deletes it and the next build
+# overwrites what it held. The archive is the record; see ARCHIVE_DIR.
+DEB_OUTPUT_DIR ?= build/output
+# ARCHIVE_DIR has no default on purpose. An archive is a record of a deployed
+# artifact, and a default would put it somewhere the operator did not choose and
+# would not look. A caller that wants an archive names the folder.
+ARCHIVE_DIR ?=
+# RELEASE_ARCHIVE_ROOT is the root the archive layout is built under, so every
+# project's artifacts sit in one tree: {root}/{project}/{version}/{commit}/.
+RELEASE_ARCHIVE_ROOT ?= /opt/artifacts
+# ARCHIVE_PROJECT is the directory name inside RELEASE_ARCHIVE_ROOT. It is the
+# package name, not the repository name, so the archive is found by the name an
+# operator reads from `dpkg -l`.
+ARCHIVE_PROJECT ?= topsailai-scheduler
 
 # The version scheme a development build must use. Locked with `override` on
 # purpose: `make build VERSION_SCHEME=semver-release` must not turn a development
@@ -130,6 +158,7 @@ _EFFECTIVE_EXPECTED = $(if $(_RELEASE_EXPECTED),$(_RELEASE_EXPECTED),$(EXPECTED_
 .PHONY: all build test cover vet fmt check clean run restart service \
 	install uninstall install-dry-run \
 	version verify-version release-check release release-dry-run \
+	deb deb-inspect archive deb-archive \
 	test-version test-version-negative test-deploy
 
 all: check
@@ -277,10 +306,76 @@ release:
 release-dry-run:
 	@sh $(RELEASE_SH) --dry-run $(REVISION)
 
+# deb builds the Debian package from the current tree.
+#
+# It depends on `build` because the package carries the compiled binary, and a
+# package built from a stale binary is the defect the version guard exists to
+# catch. The guard runs inside `build`, so a package can never be produced from
+# a binary whose stamp disagrees with it.
+#
+# The version scheme is the effective one, not the locked development value.
+# A development package is 0.x.y-0.dev<time>.<commit> and a release package is
+# 0.x.y-<REVISION>; the release chain supplies the second form through
+# _RELEASE_SCHEME, and a plain `make deb` produces the first. Passing
+# VERSION_SCHEME here instead would ignore the release channel, because that
+# name is locked with `override`, and the release would then ship a package
+# whose version disagrees with the stamp the binary was built against.
+# REVISION is exported because the packager reads it from the environment
+# rather than from an argument.
+#
+# The recipe contains no `$(MAKE)`, so `make -n deb` is a real dry run.
+deb: build
+	@mkdir -p $(DEB_OUTPUT_DIR)
+	REVISION=$(REVISION) $(DEV_TOOLS) deb-build-cython-py3 \
+		-p $(PROJECT_HOME) \
+		-o $(abspath $(DEB_OUTPUT_DIR)) \
+		-s $(_EFFECTIVE_SCHEME)
+
+# deb-inspect prints the control fields of the package this tree would produce,
+# so an operator can confirm the version and the dependency list without
+# installing it. It is read-only and refuses when no package exists.
+deb-inspect:
+	@set -e; \
+	deb=$$(ls $(DEB_OUTPUT_DIR)/*.deb 2>/dev/null | head -1); \
+	if [ -z "$$deb" ]; then \
+		echo "deb-inspect: no package in $(DEB_OUTPUT_DIR); run 'make deb' first" >&2; \
+		exit 1; \
+	fi; \
+	echo "package: $$deb"; \
+	dpkg-deb -f "$$deb" Package Version Architecture Depends; \
+	echo "contents:"; \
+	dpkg-deb -c "$$deb" | awk '{print $$6}' | sed '/^$$/d'
+
+# archive copies a verified package set out of the build directory into a path
+# no clean target reaches, and writes a manifest that answers which binary this
+# is and where the repository stood when the archive was made.
+#
+# ARCHIVE_DIR has no default, so a caller must name the destination. The script
+# refuses a missing or relative path rather than guessing one.
+archive:
+	@set -e; \
+	if [ -z "$(ARCHIVE_DIR)" ]; then \
+		echo "archive: ARCHIVE_DIR is empty; pass ARCHIVE_DIR=<absolute path>" >&2; \
+		exit 1; \
+	fi; \
+	sh build/archive-artifacts.sh \
+		--deb-dir $(abspath $(DEB_OUTPUT_DIR)) \
+		--archive-root $(ARCHIVE_DIR) \
+		--project $(ARCHIVE_PROJECT)
+
+# deb-archive is the common case: archive under the shared release root, in the
+# layout every project uses, {root}/{project}/{version}/{commit}/.
+deb-archive:
+	@$(MAKE) archive ARCHIVE_DIR=$(RELEASE_ARCHIVE_ROOT)
+
 # clean removes build and test artifacts.
 #
 # The stamp is removed with the binary: a stamp left behind would describe a
 # binary that no longer exists, and the next guard run would compare a fresh
 # binary against a stale claim.
+#
+# The package output is removed too. It is scratch space, and a package left
+# beside a fresh binary is the artifact a later `dpkg -i` picks up by accident.
+# The archive is what survives a clean; see the archive target.
 clean:
-	rm -rf $(BIN) $(STAMP) .tmp/coverage.out
+	rm -rf $(BIN) $(STAMP) .tmp/coverage.out $(DEB_OUTPUT_DIR)

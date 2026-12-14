@@ -114,7 +114,20 @@ ProtectHome=false
 # The run root is the parent of the tasks folder. A task's own YAML may name a
 # workspace anywhere, so the unit grants the folder that holds both the task
 # files and their run workspaces rather than guessing one workspace path.
-ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ @SCHEDULER_WORK_REPO@/.git @SCHEDULER_WORK_REPO@/.gitignore @SCHEDULER_REFLECTION_DIR@
+# The last three entries carry a `-` prefix, which is systemd's own marker for
+# "grant this path when it exists, ignore it when it does not". They are the
+# paths the daily task needs, not the paths the scheduler binary needs: the Go
+# code reads no work repository, so a host without one still runs the scheduler
+# correctly. Without the prefix, a host that has no work repository fails to
+# start with `status=226/NAMESPACE` and `Failed to set up mount namespacing`,
+# because systemd refuses to bind-mount a missing path. Measured 2026-12-14 on
+# systemd 245: the same unit started normally once the prefix was added.
+#
+# The prefix is not a way to hide a wrong site value. install.sh still refuses
+# when the work repository it was told about does not exist, because that is an
+# operator naming a path that should be there; the prefix only covers a host
+# where the daily task has no repository to commit into yet.
+ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ -@SCHEDULER_WORK_REPO@/.git -@SCHEDULER_WORK_REPO@/.gitignore -@SCHEDULER_REFLECTION_DIR@
 LimitNOFILE=65536
 
 # [Install] is what makes `systemctl enable` possible. Without it the unit can be
