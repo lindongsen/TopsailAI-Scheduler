@@ -64,7 +64,7 @@ check_derivation() {
 	printf '\n[derivation]\n'
 
 	base="$(sh "${VERSION_SH}" base)"
-	assert_equals "0.1.0" "${base}" "VERSION holds the bare upstream version"
+	assert_equals "$(tr -d "[:space:]" < "${REPO_ROOT}/VERSION")" "${base}" "VERSION holds the bare upstream version"
 
 	commit="$(sh "${VERSION_SH}" commit)"
 	head="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
@@ -348,8 +348,8 @@ check_rehearsal_plan_in_clean_repository() {
 	output="$(cat "${WORK}/out")"
 	assert_contains "${output}" "rehearsal complete" "the rehearsal reports that it stopped"
 	assert_contains "${output}" "no tag was created" "the rehearsal states that no tag was created"
-	assert_contains "${output}" "would run: git tag -a v0.1.0" "the rehearsal prints the tag it would create"
-	assert_contains "${output}" "would run: git push origin v0.1.0" "the rehearsal prints the push it would make"
+	assert_contains "${output}" "would run: git tag -a v$(sh "${VERSION_SH}" base)" "the rehearsal prints the tag it would create"
+	assert_contains "${output}" "would run: git push origin v$(sh "${VERSION_SH}" base)" "the rehearsal prints the push it would make"
 	assert_contains "${output}" "_RELEASE_SCHEME=semver-release" "the rehearsal prints the private release channel"
 
 	clean_tags_after="$(git -C "${clean}" tag -l | wc -l | tr -d ' ')"
@@ -586,7 +586,7 @@ check_version_layout() {
 
 	# The derivation must read through the symlink, which is what makes the move
 	# safe for every caller that still names the project folder.
-	assert_equals "0.1.0" "$(sh "${VERSION_SH}" base)" "version.sh reads the version through the symlink"
+	assert_equals "$(tr -d "[:space:]" < "${repo_version}")" "$(sh "${VERSION_SH}" base)" "version.sh reads the version through the symlink"
 
 	# The release gate reads VERSION from HEAD. `HEAD:VERSION` is repository-root
 	# relative and returns the real blob; `HEAD:./VERSION` returns the symlink's
@@ -602,7 +602,7 @@ check_version_layout() {
 	assert_not_matches '^\.\./' "${committed}" "HEAD:VERSION never returns the symlink target text"
 
 	if git -C "${REPO_ROOT}" cat-file -e "HEAD:VERSION" 2>/dev/null; then
-		assert_equals "0.1.0" "${committed}" "HEAD:VERSION returns the committed version"
+		assert_equals "$(sh "${VERSION_SH}" base)" "${committed}" "HEAD:VERSION returns the committed version"
 	else
 		# Not committed yet: the gate must refuse rather than compare against an
 		# empty string and pass. This is the fail-closed behaviour, not a skip.
@@ -646,7 +646,7 @@ check_root_makefile_forwards() {
 	# build without the -ldflags list would produce a binary reporting
 	# 0.0.0-unpackaged, and the version output would silently regress while every
 	# other check still passed.
-	assert_contains "$(cat "${WORK}/out")" "-X main.version=0.1.0" "the forwarded recipe injects the base version"
+	assert_contains "$(cat "${WORK}/out")" "-X main.version=$(sh "${VERSION_SH}" base)" "the forwarded recipe injects the base version"
 
 	# A dry run must not build. The stamp's mtime is the witness: a real build
 	# rewrites it, a dry run leaves it alone.
@@ -691,8 +691,8 @@ check_version_output() {
 	# The first line carries the component name and the version, because the two
 	# most common machine uses are head -1 and awk 'NR==1{print $2}'.
 	first_line="$("${BINARY}" --version | head -1)"
-	assert_equals "topsailai_scheduler 0.1.0" "${first_line}" "the first line is the component and the base version"
-	assert_equals "0.1.0" "$("${BINARY}" --version | awk 'NR==1{print $2}')" "the second field of the first line is the version"
+	assert_equals "topsailai_scheduler $(sh "${VERSION_SH}" base)" "${first_line}" "the first line is the component and the base version"
+	assert_equals "$(sh "${VERSION_SH}" base)" "$("${BINARY}" --version | awk 'NR==1{print $2}')" "the second field of the first line is the version"
 
 	# -v and --version must answer identically, so one inspection script parses
 	# every spelling.
@@ -702,7 +702,7 @@ check_version_output() {
 	# string. A binary claiming 0.1.0-0.dev... would be claiming a version that
 	# was never released.
 	version_field="$("${BINARY}" --version --json | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
-	assert_equals "0.1.0" "${version_field}" "the reported version is the base version, not a development string"
+	assert_equals "$(sh "${VERSION_SH}" base)" "${version_field}" "the reported version is the base version, not a development string"
 	assert_not_matches '^[0-9]+\.[0-9]+\.[0-9]+-' "${version_field}" "the reported version carries no revision or dev suffix"
 
 	# Every key the contract names must be present and the object must parse.
