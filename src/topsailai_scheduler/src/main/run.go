@@ -84,6 +84,11 @@ func runDaemon(args []string) int {
 	if err != nil {
 		return fail("%v", err)
 	}
+	admissionScript, err := cfg.AbsoluteAdmissionScript()
+	if err != nil {
+		return fail("resolve admission script: %v", err)
+	}
+	cfg.AdmissionScript = admissionScript
 	providers := provider.NewResolver(provider.ResolverOptions{
 		CallTimeout:    cfg.ProviderCallTimeout,
 		MaxOutputBytes: cfg.MaxOutputBytes,

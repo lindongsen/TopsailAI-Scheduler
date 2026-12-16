@@ -54,6 +54,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ProviderCallTimeout != DefaultProviderCallTimeout {
 		t.Errorf("expected provider call timeout %v, got %v", DefaultProviderCallTimeout, cfg.ProviderCallTimeout)
 	}
+	if cfg.AdmissionScript != "" {
+		t.Errorf("expected no admission script by default, got %q", cfg.AdmissionScript)
+	}
+	if cfg.AdmissionTimeout != DefaultAdmissionTimeout {
+		t.Errorf("expected admission timeout %v, got %v", DefaultAdmissionTimeout, cfg.AdmissionTimeout)
+	}
 	if cfg.MinContentRunes != DefaultMinContentRunes {
 		t.Errorf("expected min content runes %d, got %d", DefaultMinContentRunes, cfg.MinContentRunes)
 	}
@@ -89,6 +95,8 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvMaxOutputBytes, "2048")
 	t.Setenv(EnvPollInterval, "2s")
 	t.Setenv(EnvProviderCallTimeout, "15s")
+	t.Setenv(EnvAdmissionScript, "/opt/admission.sh")
+	t.Setenv(EnvAdmissionTimeout, "7s")
 	t.Setenv(EnvControlSocket, "/run/scheduler.sock")
 	t.Setenv(EnvMinContentRunes, "45")
 
@@ -113,6 +121,8 @@ func TestLoadOverrides(t *testing.T) {
 		"max output":            {cfg.MaxOutputBytes, 2048},
 		"poll interval":         {cfg.PollInterval, 2 * time.Second},
 		"call timeout":          {cfg.ProviderCallTimeout, 15 * time.Second},
+		"admission script":      {cfg.AdmissionScript, "/opt/admission.sh"},
+		"admission timeout":     {cfg.AdmissionTimeout, 7 * time.Second},
 		"control socket":        {cfg.ControlSocket, "/run/scheduler.sock"},
 		"min content runes":     {cfg.MinContentRunes, 45},
 	}
@@ -127,16 +137,17 @@ func TestLoadOverrides(t *testing.T) {
 // error rather than a silent fallback, so a typo is not mistaken for a default.
 func TestLoadRejectsInvalidValues(t *testing.T) {
 	cases := map[string]struct{ name, value string }{
-		"non-integer size":    {EnvLogMaxSizeMB, "big"},
-		"non-integer backups": {EnvLogMaxBackups, "many"},
-		"non-integer age":     {EnvLogMaxAgeDays, "old"},
-		"non-integer slots":   {EnvMaxConcurrent, "lots"},
-		"non-integer output":  {EnvMaxOutputBytes, "huge"},
-		"non-boolean":         {EnvLogCompress, "yes-please"},
-		"non-duration":        {EnvDefaultTimeout, "soon"},
-		"bad rescan":          {EnvRescanInterval, "often"},
-		"bad grace":           {EnvShutdownGrace, "later"},
-		"non-integer runes":   {EnvMinContentRunes, "many"},
+		"non-integer size":      {EnvLogMaxSizeMB, "big"},
+		"non-integer backups":   {EnvLogMaxBackups, "many"},
+		"non-integer age":       {EnvLogMaxAgeDays, "old"},
+		"non-integer slots":     {EnvMaxConcurrent, "lots"},
+		"non-integer output":    {EnvMaxOutputBytes, "huge"},
+		"non-boolean":           {EnvLogCompress, "yes-please"},
+		"non-duration":          {EnvDefaultTimeout, "soon"},
+		"bad rescan":            {EnvRescanInterval, "often"},
+		"bad grace":             {EnvShutdownGrace, "later"},
+		"non-integer runes":     {EnvMinContentRunes, "many"},
+		"bad admission timeout": {EnvAdmissionTimeout, "soon"},
 	}
 	for name, testCase := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -164,16 +175,17 @@ func TestValidateRejectsOutOfRange(t *testing.T) {
 	}
 
 	cases := map[string]func(Config) Config{
-		"empty tasks root":     func(c Config) Config { c.TasksRoot = " "; return c },
-		"zero concurrency":     func(c Config) Config { c.MaxConcurrent = 0; return c },
-		"zero output cap":      func(c Config) Config { c.MaxOutputBytes = 0; return c },
-		"zero timeout":         func(c Config) Config { c.DefaultTimeout = 0; return c },
-		"zero rescan":          func(c Config) Config { c.RescanInterval = 0; return c },
-		"negative grace":       func(c Config) Config { c.ShutdownGrace = -time.Second; return c },
-		"empty control socket": func(c Config) Config { c.ControlSocket = ""; return c },
-		"zero poll interval":   func(c Config) Config { c.PollInterval = 0; return c },
-		"zero call timeout":    func(c Config) Config { c.ProviderCallTimeout = 0; return c },
-		"negative runes":       func(c Config) Config { c.MinContentRunes = -1; return c },
+		"empty tasks root":       func(c Config) Config { c.TasksRoot = " "; return c },
+		"zero concurrency":       func(c Config) Config { c.MaxConcurrent = 0; return c },
+		"zero output cap":        func(c Config) Config { c.MaxOutputBytes = 0; return c },
+		"zero timeout":           func(c Config) Config { c.DefaultTimeout = 0; return c },
+		"zero rescan":            func(c Config) Config { c.RescanInterval = 0; return c },
+		"negative grace":         func(c Config) Config { c.ShutdownGrace = -time.Second; return c },
+		"empty control socket":   func(c Config) Config { c.ControlSocket = ""; return c },
+		"zero poll interval":     func(c Config) Config { c.PollInterval = 0; return c },
+		"zero call timeout":      func(c Config) Config { c.ProviderCallTimeout = 0; return c },
+		"negative runes":         func(c Config) Config { c.MinContentRunes = -1; return c },
+		"zero admission timeout": func(c Config) Config { c.AdmissionScript = "/opt/admission.sh"; c.AdmissionTimeout = 0; return c },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -251,5 +263,21 @@ func TestAbsoluteDefaultProviderPath(t *testing.T) {
 	}
 	if absolute != "/opt/providers/mock/bin/mock" {
 		t.Errorf("expected a cleaned absolute path, got %q", absolute)
+	}
+}
+
+// TestAbsoluteAdmissionScript verifies an empty value stays empty and a relative path resolves.
+func TestAbsoluteAdmissionScript(t *testing.T) {
+	empty, err := Config{}.AbsoluteAdmissionScript()
+	if err != nil || empty != "" {
+		t.Fatalf("empty admission script = %q, %v; want empty, nil", empty, err)
+	}
+	relative, err := Config{AdmissionScript: "scripts/admit.sh"}.AbsoluteAdmissionScript()
+	if err != nil || !filepath.IsAbs(relative) {
+		t.Fatalf("relative admission script = %q, %v; want absolute", relative, err)
+	}
+	absolute, err := Config{AdmissionScript: "/opt/admit.sh"}.AbsoluteAdmissionScript()
+	if err != nil || absolute != "/opt/admit.sh" {
+		t.Fatalf("absolute admission script = %q, %v; want unchanged", absolute, err)
 	}
 }

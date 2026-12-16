@@ -1595,3 +1595,45 @@ func TestStopForwardsWhenTheRecordedPollFails(t *testing.T) {
 		t.Error("expected the failed poll to be logged")
 	}
 }
+
+// TestLaunchDeniedByAdmissionScript verifies the daemon wires the configured
+// admission script into the launch path and never starts the provider on denial.
+func TestLaunchDeniedByAdmissionScript(t *testing.T) {
+	root := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "scheduler.log")
+	recordPath := filepath.Join(t.TempDir(), "request.json")
+	writeTask(t, root, "blocked", "schedule: \"0 8 * * *\"\nlauncher: command\ncommand: /bin/sh\nargs: [\"-c\", \"exit 0\"]\n", "task content padded to the floor")
+	scriptPath := filepath.Join(t.TempDir(), "admission.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho denied-by-policy\nexit 9\n"), 0o700); err != nil {
+		t.Fatalf("write admission script: %v", err)
+	}
+	t.Setenv("FAKE_PROVIDER_RECORD", recordPath)
+
+	logger, closer, err := logging.New(logging.Options{Output: logPath, Level: "debug"})
+	if err != nil {
+		t.Fatalf("build logger: %v", err)
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+	providerPath := writeFakeProvider(t, root)
+	providers := provider.NewResolver(provider.ResolverOptions{CallTimeout: 5 * time.Second, MaxOutputBytes: 4096})
+	cfg := testConfig(root, providerPath)
+	cfg.AdmissionScript = scriptPath
+	cfg.AdmissionTimeout = time.Second
+	scheduler := New(cfg, logger, task.NewFilesystemSource(root, cfg.MinContentRunes), launcher.DefaultRegistry(), providers, providerPath)
+	if err := scheduler.rescan(); err != nil {
+		t.Fatalf("rescan failed: %v", err)
+	}
+	result, err := scheduler.Launch(runtime.LaunchRequest{TaskID: "blocked", Wait: true})
+	if err != nil {
+		t.Fatalf("Launch failed: %v", err)
+	}
+	if result.Record == nil || result.Record.ExitCode != -1 {
+		t.Fatalf("expected a denied record with exit code -1, got %+v", result.Record)
+	}
+	if _, err := os.Stat(recordPath); !os.IsNotExist(err) {
+		t.Fatalf("provider start request was recorded despite denial: %v", err)
+	}
+	if !strings.Contains(readLog(t, logPath), "denied-by-policy") {
+		t.Fatal("expected the admission denial reason in the log")
+	}
+}

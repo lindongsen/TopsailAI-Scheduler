@@ -20,16 +20,21 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"topsailai_scheduler/lock"
 	"topsailai_scheduler/provider"
+	"topsailai_scheduler/runner"
 )
 
 // DefaultPollInterval is how often a run's state is checked when no interval is
 // configured. A protocol call is a short exchange, so a few seconds is enough to
 // notice that a run ended without keeping the provider busy answering.
 const DefaultPollInterval = 5 * time.Second
+
+// DefaultAdmissionTimeout bounds an admission script when no timeout is set.
+const DefaultAdmissionTimeout = 10 * time.Second
 
 // StopTimeout bounds the stop call made when supervision ends early. It is short
 // because a provider must answer a protocol call promptly.
@@ -75,6 +80,10 @@ type Options struct {
 	Provider provider.Provider
 	// Request describes the run to start.
 	Request provider.Request
+	// AdmissionScript is an optional executable checked immediately before Start.
+	AdmissionScript string
+	// AdmissionTimeout bounds the admission script.
+	AdmissionTimeout time.Duration
 	// LockPath is the task's lock file.
 	LockPath string
 	// PollInterval is how often the run's state is checked. Zero means
@@ -153,6 +162,15 @@ func Run(ctx context.Context, options Options) Outcome {
 		outcome.Skipped = true
 		outcome.FinishedAt = time.Now()
 		return outcome
+	}
+
+	if options.AdmissionScript != "" {
+		if err := runAdmission(ctx, options.AdmissionScript, options.AdmissionTimeout, options.Request); err != nil {
+			outcome.Err = fmt.Errorf("admission denied: %w", err)
+			outcome.FinishedAt = time.Now()
+			logger.Warn("run denied by admission script", slog.String("script", options.AdmissionScript), slog.String("reason", err.Error()))
+			return outcome
+		}
 	}
 
 	handle, startErr := options.Provider.Start(ctx, options.Request)
@@ -367,4 +385,33 @@ func reconcile(ctx context.Context, implementation provider.Provider, held *lock
 		return reconciliation{}, fmt.Errorf("reconcile run %q: unexpected state %q",
 			record.RunID, observation.State)
 	}
+}
+
+// runAdmission executes the configured admission script without a shell.
+// A zero exit permits the provider start; every failure and timeout denies it.
+func runAdmission(parent context.Context, path string, timeout time.Duration, request provider.Request) error {
+	if timeout <= 0 {
+		timeout = DefaultAdmissionTimeout
+	}
+	result := runner.Run(parent, runner.Request{
+		Command: path,
+		Dir:     request.Workspace,
+		Env: append(os.Environ(),
+			"SCHEDULER_TASK_ID="+request.TaskID,
+			"SCHEDULER_TASK_PATH="+request.TaskPath,
+			"SCHEDULER_TASK_DIR="+request.TaskDir,
+			"SCHEDULER_WORKSPACE="+request.Workspace,
+		),
+		Timeout: timeout,
+	})
+	if result.TimedOut {
+		return fmt.Errorf("timed out after %s", timeout)
+	}
+	if result.Err != nil {
+		return fmt.Errorf("script failed: %w", result.Err)
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("script exited with code %d (output: %s)", result.ExitCode, strings.TrimSpace(result.Output))
+	}
+	return nil
 }

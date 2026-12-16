@@ -452,13 +452,15 @@ func (d *Daemon) execute(ctx context.Context, item task.Task, request provider.R
 	)
 
 	outcome := supervisor.Run(ctx, supervisor.Options{
-		Provider:     run.implementation,
-		Request:      request,
-		LockPath:     item.LockPath,
-		PollInterval: d.cfg.PollInterval,
-		Timeout:      request.Timeout,
-		Logger:       logger,
-		OnStart:      run.onStart,
+		Provider:         run.implementation,
+		Request:          request,
+		AdmissionScript:  d.cfg.AdmissionScript,
+		AdmissionTimeout: d.cfg.AdmissionTimeout,
+		LockPath:         item.LockPath,
+		PollInterval:     d.cfg.PollInterval,
+		Timeout:          request.Timeout,
+		Logger:           logger,
+		OnStart:          run.onStart,
 	})
 
 	d.mu.Lock()

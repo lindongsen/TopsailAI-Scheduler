@@ -37,6 +37,8 @@ const (
 	EnvPollInterval        = "SCHEDULER_POLL_INTERVAL"
 	EnvProviderCallTimeout = "SCHEDULER_PROVIDER_CALL_TIMEOUT"
 	EnvMinContentRunes     = "SCHEDULER_MIN_TASK_CONTENT_RUNES"
+	EnvAdmissionScript     = "SCHEDULER_ADMISSION_SCRIPT"
+	EnvAdmissionTimeout    = "SCHEDULER_ADMISSION_TIMEOUT"
 )
 
 // Defaults chosen so the scheduler starts correctly with almost no
@@ -57,6 +59,7 @@ const (
 	DefaultMaxOutputBytes      = 64 * 1024
 	DefaultPollInterval        = 5 * time.Second
 	DefaultProviderCallTimeout = 180 * time.Second
+	DefaultAdmissionTimeout    = 10 * time.Second
 	// DefaultMinContentRunes is the shortest task content accepted. A task
 	// whose content is empty or a bare phrase gives an agent nothing to act
 	// on, so it is rejected at load time instead of being scheduled and
@@ -115,6 +118,10 @@ type Config struct {
 	// seen. The reference provider waits up to 120 seconds for a launch, so the
 	// default of 180 seconds leaves room for that budget plus its own overhead.
 	ProviderCallTimeout time.Duration
+	// AdmissionScript is an optional executable run before a provider start.
+	AdmissionScript string
+	// AdmissionTimeout bounds the admission script execution.
+	AdmissionTimeout time.Duration
 	// MinContentRunes is the shortest task content accepted, counted in runes
 	// after trimming whitespace. It is a parameter rather than a constant in
 	// the task package so a deployment can raise or lower the floor without a
@@ -180,6 +187,7 @@ func Load() (Config, error) {
 		ControlSocket:       controlSocket,
 		PollInterval:        DefaultPollInterval,
 		ProviderCallTimeout: DefaultProviderCallTimeout,
+		AdmissionTimeout:    DefaultAdmissionTimeout,
 		MinContentRunes:     DefaultMinContentRunes,
 	}
 
@@ -201,6 +209,7 @@ func Load() (Config, error) {
 	if value := strings.TrimSpace(os.Getenv(EnvDefaultProviderPath)); value != "" {
 		cfg.DefaultProviderPath = value
 	}
+	cfg.AdmissionScript = strings.TrimSpace(os.Getenv(EnvAdmissionScript))
 
 	if cfg.LogMaxSizeMB, err = intFromEnv(EnvLogMaxSizeMB, cfg.LogMaxSizeMB); err != nil {
 		return Config{}, err
@@ -233,6 +242,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.ProviderCallTimeout, err = durationFromEnv(EnvProviderCallTimeout, cfg.ProviderCallTimeout); err != nil {
+		return Config{}, err
+	}
+	if cfg.AdmissionTimeout, err = durationFromEnv(EnvAdmissionTimeout, cfg.AdmissionTimeout); err != nil {
 		return Config{}, err
 	}
 	if cfg.MinContentRunes, err = intFromEnv(EnvMinContentRunes, cfg.MinContentRunes); err != nil {
@@ -273,6 +285,9 @@ func (c Config) Validate() error {
 	}
 	if c.ProviderCallTimeout <= 0 {
 		return fmt.Errorf("%s must be positive", EnvProviderCallTimeout)
+	}
+	if c.AdmissionScript != "" && c.AdmissionTimeout <= 0 {
+		return fmt.Errorf("%s must be positive when %s is set", EnvAdmissionTimeout, EnvAdmissionScript)
 	}
 	if c.MinContentRunes < 0 {
 		return fmt.Errorf("%s must not be negative", EnvMinContentRunes)
@@ -318,6 +333,22 @@ func (c Config) AbsoluteDefaultProviderPath() (string, error) {
 	absolute, err := filepath.Abs(c.DefaultProviderPath)
 	if err != nil {
 		return "", fmt.Errorf("resolve default provider path %q: %w", c.DefaultProviderPath, err)
+	}
+	return absolute, nil
+}
+
+// AbsoluteAdmissionScript resolves the optional admission script against the
+// working directory. An empty value stays empty, meaning admission is allowed.
+func (c Config) AbsoluteAdmissionScript() (string, error) {
+	if strings.TrimSpace(c.AdmissionScript) == "" {
+		return "", nil
+	}
+	if filepath.IsAbs(c.AdmissionScript) {
+		return filepath.Clean(c.AdmissionScript), nil
+	}
+	absolute, err := filepath.Abs(c.AdmissionScript)
+	if err != nil {
+		return "", fmt.Errorf("resolve admission script %q: %w", c.AdmissionScript, err)
 	}
 	return absolute, nil
 }

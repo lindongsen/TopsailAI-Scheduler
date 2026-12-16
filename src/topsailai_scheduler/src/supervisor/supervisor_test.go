@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -721,5 +722,48 @@ func TestTimeoutKeepsTheRecord(t *testing.T) {
 	}
 	if record.IsZero() {
 		t.Fatal("expected the record to survive a timeout, so the next start can check the run")
+	}
+}
+
+// TestAdmissionScriptControlsProviderStart verifies unset, permit, reject, and timeout decisions.
+func TestAdmissionScriptControlsProviderStart(t *testing.T) {
+	cases := []struct {
+		name, script string
+		timeout      time.Duration
+		wantStart    bool
+		wantError    string
+	}{
+		{name: "unset", wantStart: true},
+		{name: "permit", script: "#!/bin/sh\nexit 0\n", timeout: time.Second, wantStart: true},
+		{name: "reject", script: "#!/bin/sh\necho policy-denied\nexit 7\n", timeout: time.Second, wantError: "policy-denied"},
+		{name: "timeout", script: "#!/bin/sh\nsleep 2\n", timeout: 30 * time.Millisecond, wantError: "timed out"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeProvider(provider.StateFinished)
+			path := ""
+			if tc.script != "" {
+				path = filepath.Join(t.TempDir(), "admission")
+				if err := os.WriteFile(path, []byte(tc.script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			outcome := Run(context.Background(), Options{Provider: fake, Request: provider.Request{TaskID: "data/work", Workspace: t.TempDir()}, LockPath: filepath.Join(t.TempDir(), "work.lock"), PollInterval: time.Millisecond, AdmissionScript: path, AdmissionTimeout: tc.timeout})
+			started := false
+			select {
+			case <-fake.started:
+				started = true
+			default:
+			}
+			if started != tc.wantStart {
+				t.Fatalf("provider started = %v, want %v; outcome=%+v", started, tc.wantStart, outcome)
+			}
+			if tc.wantError != "" && (outcome.Err == nil || !strings.Contains(outcome.Err.Error(), tc.wantError)) {
+				t.Fatalf("error = %v, want substring %q", outcome.Err, tc.wantError)
+			}
+			if tc.wantStart && outcome.Err != nil {
+				t.Fatalf("unexpected error: %v", outcome.Err)
+			}
+		})
 	}
 }

@@ -40,6 +40,7 @@ tasks/  ──scan──▶  daemon (cron in-process)  ──launch──▶  ru
 | D13 | A stop for an unsupervised run is best effort and says so | After a restart the run table is empty, so the record is the only way to reach the run. The scheduler holds no context to cancel and no loop to observe the outcome, so it forwards a request and reports `best_effort`. Claiming more would be a lie the caller cannot detect. |
 | D14 | The rescan fingerprint covers both the `.yaml` and the `.md` | Hashing only the configuration would leave an edited task content running the old instructions until the next restart. A length-prefixed hash over both files makes a change to either one visible, and the boundary between files stays unambiguous. |
 | D15 | `enabled` is configuration, and a disabled task refuses a manual launch | The flag answers "should this task run on its schedule", not "is it running now"; the `.lock` owns the latter. A disabled task stays in `status` as `disabled` so a paused task is distinguishable from a deleted one. A manual launch is refused with `ErrTaskDisabled` because running it would contradict the task's own configuration. |
+| D16 | An optional admission script runs after the task lock and reconciliation, immediately before `Provider.Start` | The script is an execution policy, not a provider concern. Exit code 0 permits the start; a non-zero exit, launch failure, or timeout denies it and records the reason. No configured script means allow without running a helper. The timeout is bounded by `SCHEDULER_ADMISSION_TIMEOUT` (default 10s). |
 
 ## Packages
 
