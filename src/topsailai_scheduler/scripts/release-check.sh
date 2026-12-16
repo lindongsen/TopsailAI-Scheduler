@@ -66,8 +66,19 @@ fi
 # The tag is never moved or duplicated. Repackaging the same upstream version
 # uses a higher REVISION and keeps the same tag; a new upstream version needs a
 # new VERSION.
+#
+# Idempotent release: if the tag already exists and points at HEAD, the release
+# is already done and we skip. If the tag exists but points at a different commit,
+# that is an error (the tag names a different version).
 if git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v$base_version" >/dev/null 2>&1; then
-    fail "tag v$base_version already exists; a release is never retagged, so a repackaging of this version needs REVISION=2 and a new upstream version needs a new VERSION"
+    tag_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${base_version}^{commit}" 2>/dev/null || true)
+    head_commit=$(git -C "$PROJECT_ROOT" rev-parse HEAD)
+    if [ "$tag_commit" = "$head_commit" ]; then
+        printf 'release-check: tag v%s already points at HEAD [%s]; release is idempotent, skipping\n' "$base_version" "$head_commit"
+        exit 0
+    else
+        fail "tag v$base_version exists but points at [$tag_commit], not HEAD [$head_commit]; a tag is never moved. To repackage the already-released version $base_version, run: make release REVISION=$((REVISION + 1))"
+    fi
 fi
 
 # The remote is checked as well as the local repository, because a tag pushed by
