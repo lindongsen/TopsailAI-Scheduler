@@ -230,6 +230,8 @@ command: /bin/echo
 args: ["a", "b"]
 workspace: /work/demo
 timeout: 90s
+admission_script: /opt/admit.sh
+admission_timeout: 5s
 env:
   KEY: value
 `)
@@ -258,8 +260,32 @@ env:
 	if spec.Timeout.Duration != 90*time.Second {
 		t.Errorf("unexpected timeout %v", spec.Timeout.Duration)
 	}
+	if spec.AdmissionScript != "/opt/admit.sh" {
+		t.Errorf("unexpected admission script %q", spec.AdmissionScript)
+	}
+	if spec.AdmissionTimeout.Duration != 5*time.Second {
+		t.Errorf("unexpected admission timeout %v", spec.AdmissionTimeout.Duration)
+	}
 	if spec.Env["KEY"] != "value" {
 		t.Errorf("unexpected env %v", spec.Env)
+	}
+}
+
+// TestAdmissionTimeoutRejectsBadValues verifies that a malformed or non-positive
+// admission timeout is rejected, because its unit would be ambiguous.
+func TestAdmissionTimeoutRejectsBadValues(t *testing.T) {
+	cases := map[string]string{
+		"bare number":  "schedule: \"@daily\"\nadmission_timeout: 30\n",
+		"not a period": "schedule: \"@daily\"\nadmission_timeout: soon\n",
+		"zero":         "schedule: \"@daily\"\nadmission_timeout: 0s\n",
+		"negative":     "schedule: \"@daily\"\nadmission_timeout: -5s\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseSpec([]byte(content)); err == nil {
+				t.Fatalf("expected %s to be rejected", name)
+			}
+		})
 	}
 }
 

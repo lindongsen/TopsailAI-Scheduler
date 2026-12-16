@@ -72,6 +72,15 @@ type Spec struct {
 	Workspace string `yaml:"workspace"`
 	// Timeout bounds one run. Zero means the configured default.
 	Timeout Duration `yaml:"timeout"`
+	// AdmissionScript is an optional executable checked before this task
+	// starts. Empty means the scheduler-wide admission script, and when that is
+	// also unset the start is allowed without running a helper. A relative path
+	// resolves against the scheduler working directory, the same rule as
+	// Provider.
+	AdmissionScript string `yaml:"admission_script"`
+	// AdmissionTimeout bounds this task's admission script. Zero means the
+	// scheduler-wide admission timeout.
+	AdmissionTimeout Duration `yaml:"admission_timeout"`
 	// Env holds extra environment variables for this task only.
 	Env map[string]string `yaml:"env"`
 }
@@ -91,17 +100,21 @@ type Duration struct {
 
 // UnmarshalYAML parses a duration string, rejecting a bare number because its
 // unit would be ambiguous.
+//
+// The message says "duration" rather than "timeout" because the type is shared
+// by every duration field, and a message naming the wrong field would mislead
+// whoever fixes the file.
 func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 	var text string
 	if err := value.Decode(&text); err != nil {
-		return fmt.Errorf("timeout must be a duration string such as \"30m\": %w", err)
+		return fmt.Errorf("must be a duration string such as \"30m\": %w", err)
 	}
 	parsed, err := time.ParseDuration(strings.TrimSpace(text))
 	if err != nil {
-		return fmt.Errorf("invalid timeout %q: %w", text, err)
+		return fmt.Errorf("invalid duration %q: %w", text, err)
 	}
 	if parsed <= 0 {
-		return fmt.Errorf("invalid timeout %q: must be positive", text)
+		return fmt.Errorf("invalid duration %q: must be positive", text)
 	}
 	d.Duration = parsed
 	return nil

@@ -46,8 +46,8 @@ it belongs to a task. Rotation is implemented in-process, so no external
 | `SCHEDULER_DEFAULT_PROVIDER_PATH` | none, required by `run` | Executable of the provider used by a task that names none. A relative path is resolved against the working directory. |
 | `SCHEDULER_POLL_INTERVAL` | `5s` | How often a supervised run is polled for its lifecycle state. |
 | `SCHEDULER_PROVIDER_CALL_TIMEOUT` | `180s` | How long one provider call may take before it is treated as failed. Must exceed the internal budget of any provider it supervises, otherwise the scheduler's timeout fires first and hides the provider's real diagnosis. |
-| `SCHEDULER_ADMISSION_SCRIPT` | none | Optional executable run before a provider starts. Exit code 0 permits the start; a non-zero exit, launch failure, or timeout denies it. A relative path resolves against the working directory. The script runs in the task workspace and receives `SCHEDULER_TASK_ID`, `SCHEDULER_TASK_PATH`, `SCHEDULER_TASK_DIR`, and `SCHEDULER_WORKSPACE`. |
-| `SCHEDULER_ADMISSION_TIMEOUT` | `10s` | Maximum time the admission script may run. A timeout denies the start. Must be positive when an admission script is configured. |
+| `SCHEDULER_ADMISSION_SCRIPT` | none | Optional executable run before a provider starts. Exit code 0 permits the start; a non-zero exit, launch failure, or timeout denies it. A relative path resolves against the working directory. The script runs in the task workspace and receives `SCHEDULER_TASK_ID`, `SCHEDULER_TASK_PATH`, `SCHEDULER_TASK_DIR`, and `SCHEDULER_WORKSPACE`. A task's `admission_script` overrides this value; a task that omits the field inherits it. |
+| `SCHEDULER_ADMISSION_TIMEOUT` | `10s` | Maximum time the admission script may run. A timeout denies the start. Must be positive when an admission script is configured. A task's `admission_timeout` overrides this value; a task that omits the field inherits it. |
 | `SCHEDULER_WORKSPACE` | working directory | Default workspace for a task that sets none. |
 | `SCHEDULER_DEFAULT_TIMEOUT` | `30m` | Timeout for a task that sets none. |
 | `SCHEDULER_MAX_CONCURRENT` | `4` | Maximum number of runs executing at once. |

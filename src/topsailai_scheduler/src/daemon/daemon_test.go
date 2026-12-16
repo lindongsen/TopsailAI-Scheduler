@@ -1637,3 +1637,101 @@ func TestLaunchDeniedByAdmissionScript(t *testing.T) {
 		t.Fatal("expected the admission denial reason in the log")
 	}
 }
+
+// admissionTestDaemon builds a daemon over root with the given scheduler-wide
+// admission script and timeout, and returns it with its log path.
+func admissionTestDaemon(t *testing.T, root, logPath, globalScript string, globalTimeout time.Duration) *Daemon {
+	t.Helper()
+
+	logger, closer, err := logging.New(logging.Options{Output: logPath, Level: "debug"})
+	if err != nil {
+		t.Fatalf("build logger: %v", err)
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+	providerPath := writeFakeProvider(t, root)
+	providers := provider.NewResolver(provider.ResolverOptions{CallTimeout: 5 * time.Second, MaxOutputBytes: 4096})
+	cfg := testConfig(root, providerPath)
+	cfg.AdmissionScript = globalScript
+	cfg.AdmissionTimeout = globalTimeout
+	return New(cfg, logger, task.NewFilesystemSource(root, cfg.MinContentRunes), launcher.DefaultRegistry(), providers, providerPath)
+}
+
+// TestPerTaskAdmissionScript verifies that a task's own admission script
+// controls its start, overrides the scheduler-wide script, and is inherited
+// when the task omits the field.
+func TestPerTaskAdmissionScript(t *testing.T) {
+	permit := "#!/bin/sh\nexit 0\n"
+	deny := "#!/bin/sh\necho task-policy-denied\nexit 7\n"
+	slow := "#!/bin/sh\nsleep 2\n"
+
+	cases := []struct {
+		name          string
+		taskScript    string
+		taskTimeout   string
+		globalScript  string
+		globalTimeout time.Duration
+		wantStart     bool
+		wantLog       string
+	}{
+		{name: "task permits", taskScript: permit, taskTimeout: "1s", wantStart: true},
+		{name: "task rejects", taskScript: deny, taskTimeout: "1s", wantLog: "task-policy-denied"},
+		{name: "task times out", taskScript: slow, taskTimeout: "30ms", wantLog: "timed out"},
+		{name: "task overrides denying global", taskScript: permit, taskTimeout: "1s", globalScript: deny, globalTimeout: time.Second, wantStart: true},
+		{name: "omitted inherits denying global", globalScript: deny, globalTimeout: time.Second, wantLog: "task-policy-denied"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			logPath := filepath.Join(t.TempDir(), "scheduler.log")
+			recordPath := filepath.Join(t.TempDir(), "request.json")
+			t.Setenv("FAKE_PROVIDER_RECORD", recordPath)
+
+			scriptDir := t.TempDir()
+			writeScript := func(name, body string) string {
+				path := filepath.Join(scriptDir, name)
+				if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+					t.Fatalf("write script %s: %v", name, err)
+				}
+				return path
+			}
+
+			yaml := "schedule: \"0 8 * * *\"\nlauncher: command\ncommand: /bin/sh\nargs: [\"-c\", \"exit 0\"]\n"
+			if tc.taskScript != "" {
+				yaml += "admission_script: " + writeScript("task.sh", tc.taskScript) + "\n"
+			}
+			if tc.taskTimeout != "" {
+				yaml += "admission_timeout: " + tc.taskTimeout + "\n"
+			}
+			writeTask(t, root, "gated", yaml, "task content padded to the floor")
+
+			globalScript := ""
+			if tc.globalScript != "" {
+				globalScript = writeScript("global.sh", tc.globalScript)
+			}
+			scheduler := admissionTestDaemon(t, root, logPath, globalScript, tc.globalTimeout)
+			if err := scheduler.rescan(); err != nil {
+				t.Fatalf("rescan failed: %v", err)
+			}
+			result, err := scheduler.Launch(runtime.LaunchRequest{TaskID: "gated", Wait: true})
+			if err != nil {
+				t.Fatalf("Launch failed: %v", err)
+			}
+
+			_, statErr := os.Stat(recordPath)
+			started := statErr == nil
+			if started != tc.wantStart {
+				t.Fatalf("provider started = %v, want %v; record=%+v", started, tc.wantStart, result.Record)
+			}
+			if tc.wantStart && (result.Record == nil || result.Record.ExitCode != 0) {
+				t.Fatalf("expected a clean record, got %+v", result.Record)
+			}
+			if !tc.wantStart && (result.Record == nil || result.Record.ExitCode != -1) {
+				t.Fatalf("expected a denied record with exit code -1, got %+v", result.Record)
+			}
+			if tc.wantLog != "" && !strings.Contains(readLog(t, logPath), tc.wantLog) {
+				t.Fatalf("expected %q in the log", tc.wantLog)
+			}
+		})
+	}
+}

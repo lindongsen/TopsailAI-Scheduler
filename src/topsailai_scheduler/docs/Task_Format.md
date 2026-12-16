@@ -126,6 +126,8 @@ command: /bin/true        # optional, only for the command launcher
 args: []                  # optional, extra arguments
 workspace: /work/foo      # optional, default SCHEDULER_WORKSPACE
 timeout: 30m              # optional, default SCHEDULER_DEFAULT_TIMEOUT
+admission_script: /srv/admission.sh  # optional, default SCHEDULER_ADMISSION_SCRIPT
+admission_timeout: 10s    # optional, default SCHEDULER_ADMISSION_TIMEOUT
 env:                      # optional, extra environment for this task
   KEY: value
 ```
@@ -214,13 +216,15 @@ A duration such as `30m` or `2s`. A run exceeding it is stopped through its
 provider, which ends the run and its process group so a task that spawns children
 leaves no orphan.
 
-This is the only timeout a task can set. Two other timeouts exist around it and
-are scheduler-wide, because they describe how the scheduler watches every run
-rather than how long one task may work:
+This is the only timeout on the run itself. Two other timeouts exist around it
+and are scheduler-wide, because they describe how the scheduler watches every
+run rather than how long one task may work. A task may also bound its own
+admission script with `admission_timeout`, described below:
 
 | Timeout | Default | Set by | Scope |
 |---|---|---|---|
 | `timeout` | `SCHEDULER_DEFAULT_TIMEOUT` (`30m`) | this field | one task |
+| `admission_timeout` | `SCHEDULER_ADMISSION_TIMEOUT` (`10s`) | this field | one task's admission script |
 | `SCHEDULER_POLL_INTERVAL` | `5s` | environment | every task |
 | `SCHEDULER_PROVIDER_CALL_TIMEOUT` | `180s` | environment | every provider call |
 
@@ -233,6 +237,29 @@ internal budget.
 A task cannot set the poll interval. Writing `poll_interval` in a task file is
 rejected as an unknown field rather than silently ignored, because a per-task
 poll rate would make the scheduler's own timing impossible to reason about.
+
+### admission_script and admission_timeout
+
+An optional executable checked before this task starts, after the task lock and
+reconciliation and immediately before the provider is asked to start. Exit code
+0 permits the start; a non-zero exit, a launch failure, or a timeout denies it
+and records the reason. The script runs in the task workspace without a shell
+and receives `SCHEDULER_TASK_ID`, `SCHEDULER_TASK_PATH`, `SCHEDULER_TASK_DIR`,
+and `SCHEDULER_WORKSPACE`.
+
+`admission_script` is optional. When omitted, the task inherits
+`SCHEDULER_ADMISSION_SCRIPT`; when neither is set, admission is allowed without
+running a helper. A task-level script overrides the scheduler-wide one, so a
+task cannot silently opt out of a global gate. A relative path resolves against
+the scheduler working directory, the same rule as `provider`.
+
+`admission_timeout` is a duration such as `10s`. When omitted, the task inherits
+`SCHEDULER_ADMISSION_TIMEOUT` (default 10s). A timeout denies the start.
+
+```yaml
+admission_script: /srv/admission.sh
+admission_timeout: 10s
+```
 
 ### env
 

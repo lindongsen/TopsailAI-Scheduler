@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -454,8 +455,8 @@ func (d *Daemon) execute(ctx context.Context, item task.Task, request provider.R
 	outcome := supervisor.Run(ctx, supervisor.Options{
 		Provider:         run.implementation,
 		Request:          request,
-		AdmissionScript:  d.cfg.AdmissionScript,
-		AdmissionTimeout: d.cfg.AdmissionTimeout,
+		AdmissionScript:  d.admissionScriptFor(item),
+		AdmissionTimeout: d.admissionTimeoutFor(item),
 		LockPath:         item.LockPath,
 		PollInterval:     d.cfg.PollInterval,
 		Timeout:          request.Timeout,
@@ -620,6 +621,41 @@ func (d *Daemon) providerPathFor(item task.Task) string {
 		return path
 	}
 	return absolute
+}
+
+// admissionScriptFor returns the admission script a task selects, defaulting to
+// the scheduler-wide one.
+//
+// A task-level script overrides the global script, and an omitted field
+// inherits it, so a task cannot silently opt out of a scheduler-wide gate. A
+// relative path resolves against the scheduler working directory, the same rule
+// as Provider. An empty result means admission is allowed without running a
+// helper.
+func (d *Daemon) admissionScriptFor(item task.Task) string {
+	path := strings.TrimSpace(item.Spec.AdmissionScript)
+	if path == "" {
+		return d.cfg.AdmissionScript
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return absolute
+}
+
+// admissionTimeoutFor returns the admission timeout a task selects, defaulting
+// to the scheduler-wide one.
+//
+// A task-level timeout overrides the global timeout, and an omitted field
+// inherits it. Zero means the supervisor's own default.
+func (d *Daemon) admissionTimeoutFor(item task.Task) time.Duration {
+	if item.Spec.AdmissionTimeout.Duration > 0 {
+		return item.Spec.AdmissionTimeout.Duration
+	}
+	return d.cfg.AdmissionTimeout
 }
 
 // reportFailures logs load errors, suppressing repeats of an unchanged failure.
