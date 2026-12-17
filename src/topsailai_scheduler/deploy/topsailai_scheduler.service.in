@@ -127,7 +127,7 @@ ProtectHome=false
 # when the work repository it was told about does not exist, because that is an
 # operator naming a path that should be there; the prefix only covers a host
 # where the daily task has no repository to commit into yet.
-ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ -@SCHEDULER_WORK_REPO@/.git -@SCHEDULER_WORK_REPO@/.gitignore -@SCHEDULER_REFLECTION_DIR@
+ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ @SCHEDULER_WORK_REPO@
 LimitNOFILE=65536
 
 # [Install] is what makes `systemctl enable` possible. Without it the unit can be

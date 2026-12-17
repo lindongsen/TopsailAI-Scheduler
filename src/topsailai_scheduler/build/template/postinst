@@ -139,6 +139,7 @@ case "$1" in
         STATE_DIR="$${SCHEDULER_STATE_DIR:-$${SCHEDULER_HOME}/state}"
         SOCKET_DIR="$${SCHEDULER_SOCKET_DIR:-$${HOME:-/root}/.topsailai}"
         RUN_ROOT="$${SCHEDULER_RUN_ROOT:-$(dirname -- "$${TASKS_ROOT}")}"
+        WORK_REPO="$${SCHEDULER_WORK_REPO:-/work}"
 
         # These are the paths the unit grants write access to and that this
         # package owns. They are created empty: the daemon populates them, and a
@@ -223,6 +224,7 @@ case "$1" in
              SCHEDULER_TASKS_ROOT="$${TASKS_ROOT}" \
              SCHEDULER_SOCKET_DIR="$${SOCKET_DIR}" \
              SCHEDULER_RUN_ROOT="$${RUN_ROOT}" \
+             SCHEDULER_WORK_REPO="$${WORK_REPO}" \
              sh "$${RENDERER}" > "$${tmp_unit}"; then
             echo "topsailai-scheduler: the unit could not be rendered; nothing was installed" >&2
             echo "topsailai-scheduler: if the message above names the topsailai CLI, pass" >&2
