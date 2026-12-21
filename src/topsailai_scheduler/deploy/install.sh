@@ -172,6 +172,12 @@ unit_path=/etc/systemd/system/$unit_name.service
 built_binary=$project_home/bin/topsailai_scheduler
 provider_src=$project_home/providers/scheduler-provider-topsailai
 provider_dst=$scheduler_home/providers/scheduler-provider-topsailai
+# The command provider runs the executable a task names, so a task with
+# `launcher: command` works without pointing at the test-only mock. It is
+# installed beside the default provider because a task selects it by absolute
+# path, and a path that exists only in a checkout would break after a clean.
+command_provider_src=$project_home/providers/scheduler-provider-command
+command_provider_dst=$scheduler_home/providers/scheduler-provider-command
 
 # run prints a command and, unless this is a dry run, executes it. Every mutation
 # goes through here so --dry-run is a complete description of the real run rather
@@ -214,6 +220,13 @@ fi
 # The provider is named by absolute path in the unit and `run` exits without it.
 if [ ! -f "$provider_src/bin/scheduler-provider-topsailai" ]; then
     echo "install: provider not found: $provider_src/bin/scheduler-provider-topsailai" >&2
+    exit 1
+fi
+
+# The command provider is selected by absolute path from a task, so a task that
+# names it would fail at its first due time if the install omitted it.
+if [ ! -f "$command_provider_src/bin/scheduler-provider-command" ]; then
+    echo "install: provider not found: $command_provider_src/bin/scheduler-provider-command" >&2
     exit 1
 fi
 
@@ -310,6 +323,16 @@ run install -m 0755 "$built_binary" "$bin_dir/topsailai_scheduler"
 run mkdir -p "$provider_dst/bin"
 run install -m 0755 "$provider_src/bin/scheduler-provider-topsailai" \
     "$provider_dst/bin/scheduler-provider-topsailai"
+
+# The command provider is installed the same way: one self-contained script and
+# its README, so a task can name it by absolute path after an install.
+run mkdir -p "$command_provider_dst/bin"
+run install -m 0755 "$command_provider_src/bin/scheduler-provider-command" \
+    "$command_provider_dst/bin/scheduler-provider-command"
+if [ -f "$command_provider_src/README.md" ]; then
+    run install -m 0644 "$command_provider_src/README.md" \
+        "$command_provider_dst/README.md"
+fi
 
 # The unit's Documentation= line points at {SCHEDULER_HOME}/README.md, so the
 # document has to be there or the reference is dead.

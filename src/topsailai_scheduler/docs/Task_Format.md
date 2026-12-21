@@ -173,7 +173,8 @@ default because a provider such as `scheduler-provider-topsailai` already knows 
 agent, so the scheduler does not need to describe the command line.
 
 `command` is only meaningful with a provider that runs whatever it is told, such
-as `mock`. A provider that wraps one fixed tool ignores it.
+as `scheduler-provider-command` (installed beside the default provider) or the
+test-only `mock`. A provider that wraps one fixed tool ignores it.
 
 ### provider
 

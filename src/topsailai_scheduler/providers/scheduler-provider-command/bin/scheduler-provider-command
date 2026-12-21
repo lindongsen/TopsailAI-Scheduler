@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Command provider for the scheduler.
+
+This is an independent project. It speaks the provider protocol documented in
+the scheduler's docs/Provider_Contract.md and nothing else: it reads one JSON
+document on stdin, writes one JSON document on stdout, and keeps diagnostics on
+stderr.
+
+It runs the executable a task names, detached, and reports whether that process
+is still alive. Three operations:
+
+    scheduler-provider-command start   run command + args, return a handle
+    scheduler-provider-command poll    report whether that run is still alive
+    scheduler-provider-command stop    end that run's process group
+
+The provider never decides whether the work succeeded. It reports whether the
+process is alive and, once it has ended, the exit status it produced. Judging
+that status belongs to the task's Markdown content.
+
+It is the production counterpart of providers/mock: the same protocol and the
+same execution model, with the differences a real deployment needs:
+
+  * an empty command is refused instead of silently running /bin/true, because
+    a task that asks for the command launcher and names no executable is a
+    configuration error, not a no-op;
+  * a run this provider holds no record of answers `unknown` with
+    `reason: no_record`, so the scheduler clears a stale lock record instead of
+    treating the task as busy forever;
+  * `stop` escalates from SIGTERM to SIGKILL after a grace period, so a run that
+    ignores SIGTERM still ends within the stop call's budget;
+  * state records are pruned after a retention window, so the state folder does
+    not grow without bound.
+"""
+
+import datetime
+import glob
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+# PROTOCOL_VERSION is the protocol revision this provider implements.
+PROTOCOL_VERSION = 1
+
+# STATE_DIR_ENV names the environment variable holding the state folder.
+STATE_DIR_ENV = "COMMAND_PROVIDER_STATE_DIR"
+
+# STATE_DIR_NAME is the folder created under TOPSAILAI_HOME for run records.
+# The project name is the prefix so several providers can share one home
+# without colliding.
+STATE_DIR_NAME = "scheduler-provider-command"
+
+# RETENTION_ENV names the environment variable bounding how long a state record
+# is kept. Records are written on every start, so without a window the folder
+# grows without limit.
+RETENTION_ENV = "COMMAND_PROVIDER_STATE_RETENTION_DAYS"
+
+# DEFAULT_RETENTION_DAYS is how long a record is kept when the environment names
+# no value. A record is only needed while a run may still be supervised, and a
+# week covers a run that outlives its schedule.
+DEFAULT_RETENTION_DAYS = 7
+
+# STOP_GRACE_SECONDS is how long a stopped run gets to exit after SIGTERM
+# before its whole process group is killed outright. It is shorter than the
+# scheduler's stop budget so the escalation happens inside the stop call.
+STOP_GRACE_SECONDS = 5.0
+
+# REASON_NO_RECORD marks a poll reply for a run this provider holds no record
+# of. The scheduler clears its lock record on this reason, because a run that
+# cannot be observed at all would otherwise block the task forever.
+REASON_NO_RECORD = "no_record"
+
+
+def fail(message):
+    """Report a protocol failure and exit non-zero.
+
+    The scheduler treats a non-zero exit as a failed call, so a failure must
+    never be reported by exiting zero with a partial document.
+    """
+    print("command-provider: %s" % message, file=sys.stderr)
+    sys.exit(1)
+
+
+def read_document():
+    """Read the one JSON document the scheduler writes to stdin."""
+    raw = sys.stdin.read()
+    if not raw.strip():
+        fail("no request document on stdin")
+    try:
+        document = json.loads(raw)
+    except ValueError as error:
+        fail("invalid request document: %s" % error)
+    if not isinstance(document, dict):
+        fail("request document must be a JSON object")
+    return document
+
+
+def write_document(document):
+    """Write the one JSON document the scheduler reads from stdout."""
+    sys.stdout.write(json.dumps(document))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def topsailai_home():
+    """Return the TopsailAI home folder, matching the CLI's own resolution."""
+    configured = (os.environ.get("TOPSAILAI_HOME") or "").strip()
+    if configured:
+        return os.path.abspath(os.path.expanduser(configured))
+    home = (os.environ.get("HOME") or "").strip()
+    if home:
+        return os.path.join(home, ".topsailai")
+    return "/topsailai"
+
+
+def state_dir():
+    """Return the state folder, creating it when missing.
+
+    The default lives under TOPSAILAI_HOME so run records sit with the rest of
+    the runtime state. It is resolved on every call rather than at import time,
+    because TOPSAILAI_HOME may be set after this module is loaded.
+    """
+    folder = os.environ.get(STATE_DIR_ENV) or os.path.join(
+        topsailai_home(), STATE_DIR_NAME
+    )
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def record_path(folder, run_id):
+    """Return the state file path for one run."""
+    return os.path.join(folder, "%s.json" % run_id)
+
+
+def load_record(folder, run_id):
+    """Load one run's state, or None when the provider has no record of it."""
+    try:
+        with open(record_path(folder, run_id), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        # A corrupt record is not a reason to guess. Reporting unknown lets the
+        # scheduler keep supervising instead of ending a run that may be alive.
+        return None
+
+
+def save_record(folder, run_id, record):
+    """Persist one run's state."""
+    path = record_path(folder, run_id)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(record, handle)
+    os.replace(temporary, path)
+
+
+def timestamp_now():
+    """Return the current time as an ISO 8601 string with the local offset."""
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def parse_timestamp(value):
+    """Return one record's start time as an epoch number, or None.
+
+    Both shapes are accepted: an ISO 8601 string and a bare epoch number. A
+    record that cannot be aged is kept rather than deleted, because deleting it
+    would discard the only evidence of what went wrong.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    # `fromisoformat` accepts a trailing `Z` only from Python 3.11, so the
+    # explicit offset form is normalised here instead of relying on the version.
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.timestamp()
+
+
+def retention_days():
+    """Return how many days a state record is kept.
+
+    An unreadable or negative value falls back to the default rather than
+    disabling cleanup: a typo must not silently restore unbounded growth.
+    """
+    raw = (os.environ.get(RETENTION_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_RETENTION_DAYS
+    try:
+        days = int(raw)
+    except ValueError:
+        return DEFAULT_RETENTION_DAYS
+    return days if days >= 0 else DEFAULT_RETENTION_DAYS
+
+
+def process_alive(pid):
+    """Report whether a process exists.
+
+    Signal 0 performs the permission and existence check without delivering a
+    signal. A zombie still counts as existing, which is correct here: the run
+    has not been reaped, so it has not finished from the scheduler's view.
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # The process exists but belongs to another user.
+        return True
+    return True
+
+
+def group_alive(pgid):
+    """Report whether any process in a process group still exists."""
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def prune_records(folder, keep_run_id):
+    """Delete state records older than the retention window.
+
+    The record just written is never removed, even when its own timestamp looks
+    old, because a clock that moved backwards must not delete the run that is
+    about to be supervised. A record whose process group is still alive is kept
+    for the same reason: deleting it would make the run unobservable while it
+    is still working.
+    """
+    days = retention_days()
+    cutoff = time.time() - days * 86400
+    removed = 0
+    kept = 0
+    for path in glob.glob(os.path.join(folder, "*.json")):
+        name = os.path.basename(path)
+        if name.endswith(".request.json"):
+            continue
+        run_id = name[: -len(".json")]
+        if run_id == keep_run_id:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                record = json.load(handle)
+            started_at = parse_timestamp(record.get("started_at"))
+            pid = int(record.get("pid") or 0)
+        except (OSError, ValueError, TypeError):
+            kept += 1
+            continue
+        if group_alive(pid):
+            kept += 1
+            continue
+        if started_at and started_at < cutoff:
+            for suffix in (".json", ".sh", ".exit", ".out", ".request.json"):
+                try:
+                    os.remove(os.path.join(folder, run_id + suffix))
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    print(
+                        "command-provider: cannot remove stale record %s: %s"
+                        % (run_id + suffix, error),
+                        file=sys.stderr,
+                    )
+            removed += 1
+            continue
+        kept += 1
+    if removed:
+        print(
+            "command-provider: removed %d state record(s) older than %d day(s) from %s, kept %d"
+            % (removed, days, folder, kept),
+            file=sys.stderr,
+        )
+
+
+def build_script(command, args, workspace, exit_path, output_path):
+    """Build the shell script that runs one task.
+
+    A script file is used instead of a shell string so a path containing spaces,
+    quotes or shell metacharacters needs no escaping beyond shlex.quote.
+
+    The run's output is redirected to a file rather than discarded. The provider
+    owns the run, so it owns the run's output: the scheduler no longer captures
+    it, and dropping it would leave an operator with no way to see what a task
+    printed.
+    """
+    lines = ["#!/bin/sh"]
+    if workspace:
+        lines.append("cd %s || exit 1" % shlex.quote(workspace))
+    invocation = " ".join(shlex.quote(part) for part in [command] + list(args))
+    lines.append("exec >%s 2>&1" % shlex.quote(output_path))
+    lines.append(invocation)
+    lines.append("status=$?")
+    lines.append("printf '%%s' \"$status\" > %s" % shlex.quote(exit_path))
+    lines.append("exit \"$status\"")
+    return "\n".join(lines) + "\n"
+
+
+def write_request_file(folder, run_id, document):
+    """Persist the request exactly as it arrived.
+
+    The run record is the provider's own summary; this file is the wire
+    document. Keeping both lets a test assert what the scheduler actually sent
+    rather than what the provider chose to remember.
+    """
+    path = os.path.join(folder, "%s.request.json" % run_id)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, sort_keys=True)
+    os.replace(temporary, path)
+    return path
+
+
+def operation_start(document):
+    """Start one run and report its identity."""
+    folder = state_dir()
+    run_id = uuid.uuid4().hex
+
+    version = document.get("protocol_version")
+    if version != PROTOCOL_VERSION:
+        # Refusing an unknown revision is part of the contract: guessing would
+        # let a future protocol be silently misread as this one.
+        fail("unsupported protocol_version %r, this provider speaks %d"
+             % (version, PROTOCOL_VERSION))
+
+    command = (document.get("command") or "").strip()
+    if not command:
+        # The command launcher always supplies an executable. An empty one is a
+        # task that selected this provider without naming what to run, which is
+        # a configuration error rather than a no-op.
+        fail("command is required: this provider runs the executable the task names")
+
+    args = document.get("args") or []
+    if not isinstance(args, list):
+        fail("args must be a list")
+    workspace = document.get("workspace") or ""
+
+    extra = document.get("env") or {}
+    if not isinstance(extra, dict):
+        fail("env must be an object")
+
+    exit_path = os.path.join(folder, "%s.exit" % run_id)
+    output_path = os.path.join(folder, "%s.out" % run_id)
+    script_path = os.path.join(folder, "%s.sh" % run_id)
+    with open(script_path, "w", encoding="utf-8") as handle:
+        handle.write(build_script(command, args, workspace, exit_path, output_path))
+    os.chmod(script_path, 0o700)
+
+    request_path = write_request_file(folder, run_id, document)
+
+    environment = dict(os.environ)
+    for key, value in extra.items():
+        environment[str(key)] = str(value)
+
+    # start_new_session detaches the run into its own process group, so it
+    # survives this provider exiting and can be signalled as a group later.
+    process = subprocess.Popen(
+        ["/bin/sh", script_path],
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    save_record(folder, run_id, {
+        "run_id": run_id,
+        "pid": process.pid,
+        "exit_path": exit_path,
+        "output_path": output_path,
+        "script_path": script_path,
+        "request_path": request_path,
+        "started_at": timestamp_now(),
+        "protocol_version": version,
+        "task_id": document.get("task_id") or "",
+        "task_path": document.get("task_path") or "",
+        "task_dir": document.get("task_dir") or "",
+        "workspace": workspace,
+        "command": command,
+        "args": list(args),
+        "argv": [command] + list(args),
+        "env": {str(key): str(value) for key, value in extra.items()},
+        "timeout_ms": document.get("timeout_ms") or 0,
+    })
+
+    # Cleanup runs after the new record is written and before the handle is
+    # returned, so the folder is bounded by the time the run is supervised.
+    prune_records(folder, run_id)
+
+    write_document({
+        "protocol_version": PROTOCOL_VERSION,
+        "run_id": run_id,
+        "pid": process.pid,
+        "detail": "started %s" % command,
+    })
+
+
+def operation_poll(document):
+    """Report whether one run is still alive."""
+    run_id = (document.get("run_id") or "").strip()
+    if not run_id:
+        fail("poll requires run_id")
+
+    folder = state_dir()
+    record = load_record(folder, run_id)
+    if record is None:
+        # The reason is what lets the scheduler tell this apart from a run that
+        # simply has not reported yet. Without it, a lost record would look like
+        # a busy run and the task would never start again.
+        write_document({
+            "state": "unknown",
+            "exit_code": 0,
+            "detail": "no record for run %s" % run_id,
+            "reason": REASON_NO_RECORD,
+        })
+        return
+
+    pid = int(record.get("pid") or 0)
+    exit_path = record.get("exit_path") or ""
+
+    if exit_path and os.path.exists(exit_path):
+        try:
+            with open(exit_path, "r", encoding="utf-8") as handle:
+                exit_code = int((handle.read() or "0").strip() or "0")
+        except (OSError, ValueError):
+            exit_code = -1
+        write_document({
+            "state": "finished",
+            "exit_code": exit_code,
+            "detail": "exited %d" % exit_code,
+        })
+        return
+
+    if process_alive(pid):
+        write_document({
+            "state": "running",
+            "exit_code": 0,
+            "detail": "pid %d alive" % pid,
+        })
+        return
+
+    # The process is gone and wrote no exit status, so it was signalled.
+    write_document({
+        "state": "finished",
+        "exit_code": -1,
+        "detail": "pid %d ended without an exit status" % pid,
+    })
+
+
+def operation_stop(document):
+    """Ask one run to end, escalating to SIGKILL when it does not."""
+    run_id = (document.get("run_id") or "").strip()
+    if not run_id:
+        fail("stop requires run_id")
+
+    folder = state_dir()
+    record = load_record(folder, run_id)
+    if record is None:
+        # The desired state is already reached. Failing here would make a stop
+        # impossible to complete.
+        return
+
+    pid = int(record.get("pid") or 0)
+    if pid <= 0:
+        return
+
+    # Signal the whole group so a task's own children end with it.
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError as error:
+        fail("cannot signal pid %d: %s" % (pid, error))
+
+    # A run that ignores SIGTERM would otherwise survive the stop call and keep
+    # working after the scheduler believed it had ended. The grace period is
+    # bounded so the stop call still answers promptly.
+    deadline = time.time() + STOP_GRACE_SECONDS
+    while time.time() < deadline:
+        if not group_alive(pid):
+            return
+        time.sleep(0.1)
+
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError as error:
+        fail("cannot kill pid %d: %s" % (pid, error))
+
+
+def main(argv):
+    """Dispatch one protocol operation."""
+    if len(argv) != 2:
+        fail("usage: scheduler-provider-command start|poll|stop")
+
+    operation = argv[1]
+    if operation == "start":
+        operation_start(read_document())
+    elif operation == "poll":
+        operation_poll(read_document())
+    elif operation == "stop":
+        operation_stop(read_document())
+    else:
+        fail("unknown operation %r" % operation)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -28,6 +28,7 @@ one folder per component, both under the product's install root.
 |---|---|---|
 | Binary | `{TOPSAILAI_HOME}/bin/topsailai_scheduler` | The product keeps every executable in one directory, and it sits outside every git checkout, so `make clean` cannot delete the unit's `ExecStart` target. |
 | Provider | `{SCHEDULER_HOME}/providers/scheduler-provider-topsailai/bin/` | The unit names it by absolute path and `run` exits without it. It belongs to the scheduler, so it lives in the scheduler's folder. |
+| Command provider | `{SCHEDULER_HOME}/providers/scheduler-provider-command/bin/` | A task with `launcher: command` names it by absolute path, so it is installed beside the default provider rather than left in a checkout. |
 | Unit | `/lib/systemd/system/topsailai_scheduler.service` | Where a package-owned unit belongs. A unit in `/etc/systemd/system` takes precedence over this one; see [The /etc unit takes precedence](#the-etc-unit-takes-precedence). |
 | Tasks | `{TOPSAILAI_RUNTIME_HOME}/scheduler/tasks` | Operator content, outside the code tree, under the runtime home rather than the install root. |
 | State | `{SCHEDULER_HOME}/state` | Holds the control socket, so it must be writable under `ProtectSystem=strict`. |

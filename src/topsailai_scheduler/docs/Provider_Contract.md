@@ -263,3 +263,8 @@ because that run is not supervised and the stop cannot be confirmed.
 `scheduler-provider-topsailai` is one provider, not the framework. It is registered like any other and
 carries no privilege. Its own project owns its implementation; this document
 defines only what any provider must satisfy.
+
+`scheduler-provider-command` is the reference implementation for the `command`
+launcher: it runs the executable a task names and reports whether that process is
+still alive. It is the production counterpart of `providers/mock`, which stays
+test-only.

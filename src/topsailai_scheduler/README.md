@@ -110,7 +110,8 @@ reports the outcome.
 default provider is whatever `SCHEDULER_DEFAULT_PROVIDER_PATH` names, and the
 shipped `scheduler-provider-topsailai` launches an agent and ignores `command`; a
 task that wants to run a specific executable points at a provider that runs one,
-such as `mock`.
+such as `scheduler-provider-command` (installed beside the default provider) or
+the test-only `mock`.
 
 ## Version
 
@@ -197,11 +198,12 @@ shell script or a Python script, and it may live anywhere on disk. It is
 maintained as its own project and can be replaced without rebuilding the
 scheduler.
 
-Two providers ship with this repository, each an independent workspace:
+Three providers ship with this repository, each an independent workspace:
 
 | Provider | Purpose |
 |---|---|
 | `providers/mock` | Runs the command a task names. Used by the integration tests, and a worked example of the protocol. |
+| `providers/scheduler-provider-command` | Runs the command a task names in production: refuses an empty command, escalates stop to SIGKILL, and prunes its state records. |
 | `providers/scheduler-provider-topsailai` | Launches a TopsailAI agent and reports whether it is still working. |
 
 A task selects one with `provider:` in its YAML, giving the executable path. A
@@ -273,6 +275,7 @@ Each provider is tested in its own workspace:
 
 ```bash
 python3 providers/mock/tests/test_mock.py
+python3 providers/scheduler-provider-command/tests/test_command.py
 python3 providers/scheduler-provider-topsailai/tests/test_topsailai.py
 ```
 

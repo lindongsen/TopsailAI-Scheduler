@@ -49,6 +49,11 @@ topsailai-scheduler:
     # package that omitted it would install a unit that cannot start.
     'providers/scheduler-provider-topsailai/bin/scheduler-provider-topsailai': '/topsailai/scheduler/providers/scheduler-provider-topsailai/bin/scheduler-provider-topsailai'
     'providers/scheduler-provider-topsailai/README.md': '/topsailai/scheduler/providers/scheduler-provider-topsailai/README.md'
+    # The command provider runs the executable a task names. A task selects it by
+    # absolute path, so a package that omitted it would install a task that fails
+    # at its first due time.
+    'providers/scheduler-provider-command/bin/scheduler-provider-command': '/topsailai/scheduler/providers/scheduler-provider-command/bin/scheduler-provider-command'
+    'providers/scheduler-provider-command/README.md': '/topsailai/scheduler/providers/scheduler-provider-command/README.md'
     # The unit's Documentation= line points here, so the document has to exist or
     # the reference is dead.
     'README.md': '/topsailai/scheduler/README.md'
