@@ -87,3 +87,19 @@ Measured 2026-12-13: `--version`, `version` and `-v` all exit 2 with
 the binary, so the only version surface is the stamp file
 `bin/topsailai_scheduler.version`. Adding a flag needs `-ldflags` injection and a
 contract change; do not assume one exists.
+
+## A unit that launches long-lived processes must set KillMode=process
+
+Measured 2026-12-22: reinstalling the deb ran the prerm's `systemctl stop
+topsailai_scheduler`. The unit named no `KillMode`, so systemd's default
+`control-group` sent SIGTERM to every process in the service cgroup and killed
+the agent session `wa-f3a47c2afb5a` (pid 421887) while it was still working; its
+meta stayed at running with no end timestamp. A run is a separate process that
+outlives the scheduler (Design D11), so a restart or an upgrade must not destroy
+it as collateral damage.
+
+Rule: any unit whose children are meant to outlive it sets `KillMode=process`,
+and the deploy suite asserts the rendered unit (not the template) so the
+setting cannot be dropped silently. `KillSignal=SIGTERM` plus `TimeoutStopSec`
+above the shutdown grace stay as they are; `process` changes only who receives
+the signal.
