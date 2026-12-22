@@ -74,6 +74,17 @@ RestartSec=2
 TimeoutStopSec=90
 KillSignal=SIGTERM
 
+# KillMode=process, NOT systemd's default control-group. systemd sends the stop
+# signal to every process in the service cgroup, so `systemctl restart` and a
+# package upgrade's prerm `systemctl stop` killed every process the scheduler
+# had launched into that cgroup, including an agent session that was still
+# working on a run, before the scheduler could drain it or a later start could
+# adopt it. A run is a separate process that outlives the scheduler (Design D11),
+# so a restart must not destroy it as collateral damage. With process only the
+# main process receives the signal: the scheduler drains its own runs and what
+# it launched survives.
+KillMode=process
+
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

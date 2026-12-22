@@ -69,18 +69,28 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexit 0\n' \
     "${WORK}/systemctl.calls" >"${SUITE_STUB_BIN}/systemctl"
 chmod 0755 "${SUITE_STUB_BIN}/systemctl"
 
-# render runs the renderer with a controlled environment and prints the unit.
+# render_with runs the named renderer with a controlled environment.
 #
 # The environment is cleared of every variable the renderer reads, so an
 # inherited value from the caller's shell cannot make a case pass by accident.
 # Each case then sets only the variables it is about.
-render() {
+#
+# The renderer is a parameter so a control case can point at a mutated copy
+# under WORK and prove that the assertion fails without the change it protects.
+render_with() {
+    renderer=$1
+    shift
     env -u TOPSAILAI_HOME -u TOPSAILAI_RUNTIME_HOME -u TOPSAILAI_BIN_DIR \
         -u TOPSAILAI_CLI_DIR -u SCHEDULER_HOME -u SCHEDULER_TASKS_ROOT \
         -u SCHEDULER_STATE_DIR -u SCHEDULER_SOCKET_DIR -u SCHEDULER_RUN_ROOT \
         -u SCHEDULER_WORK_REPO -u SCHEDULER_REFLECTION_DIR \
         PATH="${SUITE_CLI_DIR}:/usr/bin:/bin" \
-        "$@" sh "${RENDER}"
+        "$@" sh "${renderer}"
+}
+
+# render runs the repository's renderer and prints the unit.
+render() {
+    render_with "${RENDER}" "$@"
 }
 
 # field prints one setting from a rendered unit.
@@ -262,6 +272,56 @@ check_relative_values_are_refused() {
 
     render HOME=/root SCHEDULER_TASKS_ROOT=relative/tasks >"${WORK}/out" 2>&1
     assert_exit 1 "$?" "a relative SCHEDULER_TASKS_ROOT is refused"
+}
+
+
+# check_unit_sets_kill_mode_process verifies a restart leaves a running run alive.
+#
+# systemd's default KillMode=control-group sends the stop signal to every
+# process in the service cgroup, so `systemctl restart` and a package upgrade's
+# prerm `systemctl stop` killed the agent session a run had launched while it
+# was still working. Measured 2026-12-22: reinstalling the deb killed session
+# wa-f3a47c2afb5a (pid 421887) and its meta stayed at running with no end
+# timestamp. A run is a separate process that outlives the scheduler (Design
+# D11), so the unit must signal only the main process.
+#
+# The assertion is on the rendered unit rather than on the template, because
+# the rendered unit is what systemd reads.
+check_unit_sets_kill_mode_process() {
+    printf '\n[restart does not kill launched runs]\n'
+
+    unit=$(render HOME=/root)
+    assert_equals "process" "$(field "${unit}" KillMode)" \
+        "the unit sets KillMode=process"
+
+    # The two neighbouring settings must survive the change: the scheduler
+    # drains on SIGTERM, and TimeoutStopSec exceeds the shutdown grace so
+    # systemd does not SIGKILL mid-drain.
+    assert_equals "SIGTERM" "$(field "${unit}" KillSignal)" \
+        "the stop signal stays SIGTERM so the scheduler can drain"
+    assert_equals "90" "$(field "${unit}" TimeoutStopSec)" \
+        "the stop timeout stays above the shutdown grace"
+}
+
+# check_kill_mode_assertion_fails_without_the_setting is the control case.
+#
+# A suite that passes with or without the change proves nothing about it. The
+# template is copied to a scratch folder and the KillMode line removed, giving
+# the pre-change unit; the same field assertion must then see no value. The
+# renderer is copied beside it, because it resolves its template relative to
+# itself, so the mutated template is the one this case renders.
+check_kill_mode_assertion_fails_without_the_setting() {
+    printf '\n[KillMode control with the line removed]\n'
+
+    control="${WORK}/control-render"
+    mkdir -p "${control}"
+    cp "${RENDER}" "${control}/render-unit.sh"
+    grep -v '^KillMode=' "${PROJECT_ROOT}/deploy/topsailai_scheduler.service.in" \
+        >"${control}/topsailai_scheduler.service.in"
+
+    control_unit=$(render_with "${control}/render-unit.sh" HOME=/root)
+    assert_equals "" "$(field "${control_unit}" KillMode)" \
+        "the pre-change template renders no KillMode, so the assertion fails without the line"
 }
 
 # check_install_agrees_with_the_renderer verifies the two scripts cannot disagree.
@@ -531,6 +591,8 @@ main() {
     check_cli_dir_holds_the_cli
     check_cli_dir_fails_closed
     check_relative_values_are_refused
+    check_unit_sets_kill_mode_process
+    check_kill_mode_assertion_fails_without_the_setting
     check_install_agrees_with_the_renderer
     check_install_refuses_a_missing_work_repo
     check_postinst_refuses_a_shadowing_etc_unit

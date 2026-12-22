@@ -331,6 +331,8 @@ systemctl stop topsailai_scheduler    # drain runs, then stop
 | `PATH` | The provider invokes the `topsailai` CLI by name, and the systemd default `PATH` does not contain it. The first entry is resolved from the host and refused when no CLI is found, so the unit never names a folder without the executable. |
 | `SCHEDULER_LOG_OUTPUT=stdout` | Lets journald own capture and rotation instead of running a second rotation scheme. |
 | `TimeoutStopSec=90` | Exceeds `SCHEDULER_SHUTDOWN_GRACE` (60s) so systemd does not SIGKILL during a legitimate drain. |
+| `KillSignal=SIGTERM` | The signal the scheduler handles to drain runs; a SIGKILL would abandon them. |
+| `KillMode=process` | systemd's default `control-group` sends the stop signal to every process in the unit's cgroup, so a restart or a package upgrade's `prerm` `systemctl stop` killed runs the scheduler had launched (an agent session still working) before the scheduler could drain them, and a later start could not adopt them. A run is a separate process that outlives the scheduler (Design D11). With `process` only the main process receives the signal and the scheduler drains its own runs. |
 | `ReadWritePaths` | `ProtectSystem=strict` makes the filesystem read-only; the daemon must still write the socket, the task lock files, and the run workspace. |
 | `[Install] WantedBy` | Without it the unit can be started but never enabled. |
 
