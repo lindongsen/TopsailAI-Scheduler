@@ -73,8 +73,9 @@ make install        # copy it, copy the provider, render and install the unit
 4. checks that every remaining `ReadWritePaths` target exists, because systemd
    refuses to bind-mount a missing path and the failure otherwise appears only at
    start. The paths created in step 3 are skipped, since they exist by
-   construction; what this step catches is the work repository's `.git` and
-   `.gitignore` and the reflection folder, which the script does not own;
+   construction; what this step catches is the work repository, the reflection
+   folder, and the `.git` of the repository that owns the reflection folder,
+   which the script does not own;
 5. copies the binary and the provider;
 6. installs the unit, runs `daemon-reload`, enables and restarts it.
 
@@ -97,8 +98,8 @@ repository or reflection folder lives elsewhere needs no source edit:
 | `SCHEDULER_HOME` | `$TOPSAILAI_HOME/scheduler` | The scheduler's own folder. |
 | `SCHEDULER_TASKS_ROOT` | `$TOPSAILAI_RUNTIME_HOME/scheduler/tasks`, or `$SCHEDULER_HOME/tasks` when `SCHEDULER_HOME` is set | The task tree. |
 | `SCHEDULER_STATE_DIR` | `$SCHEDULER_HOME/state` | Holds the control socket. |
-| `SCHEDULER_WORK_REPO` | `$TOPSAILAI_HOME/workspace` | The repository the daily task commits into; its `.git` and `.gitignore` are granted write access. |
-| `SCHEDULER_REFLECTION_DIR` | `$SCHEDULER_HOME/skills/ai-reflection` | The skill folder the daily task maintains. |
+| `SCHEDULER_WORK_REPO` | `$TOPSAILAI_HOME/workspace` | The repository the daily task commits into; it is granted write access whole, because the task runs `git add` and `git commit` there and edits its `.gitignore`. |
+| `SCHEDULER_REFLECTION_DIR` | discovered under `$TOPSAILAI_RUNTIME_HOME/skills`, falling back to `$SCHEDULER_HOME/skills/ai-reflection` | The skill folder the daily task maintains. The folder is granted in its resolved form, and the `.git` of the repository that owns it is granted as a separate entry so the task can commit the promoted rule list. |
 | `TOPSAILAI_CLI_DIR` | resolved, see below | The folder holding the `topsailai` CLI the provider invokes by name. |
 
 An explicit value always wins, so a caller that passes all six variables keeps
@@ -275,19 +276,21 @@ An explicit `TOPSAILAI_CLI_DIR` is not probed: it is the operator's assertion
 about the host, and only its shape is checked, like every other value. The default
 is the script's own guess, so the script must prove it.
 
-On this host the two defaults that do not exist are the work repository and the
-reflection folder, so a real install passes them explicitly:
+The reflection folder is discovered under the runtime home, so a host whose skill
+tree lives there needs no explicit value. The work repository is still a site
+value the renderer cannot guess, so a real install passes it explicitly:
 
 ```bash
-SCHEDULER_WORK_REPO=/work \
-SCHEDULER_REFLECTION_DIR=/work/skills/software-development/ai-self-improvement-for-coding/ai-reflection \
-    make install
+SCHEDULER_WORK_REPO=/work make install
 ```
 
-`/topsailai/workspace` exists but carries no `.git`, and
-`/topsailai/scheduler/skills/ai-reflection` does not exist at all, so the default
-install is refused at step 4 with the missing path named. That refusal is the
-check working, not a defect.
+`/topsailai/workspace` exists but carries no `.git`, so the default install is
+refused at step 4 with the missing path named. That refusal is the check working,
+not a defect. A host with no skill tree at all falls back to
+`$SCHEDULER_HOME/skills/ai-reflection`, which does not exist; that path sits under
+the scheduler home, which install.sh skips, and the template's `-` prefix makes
+systemd ignore the missing entry, so the install succeeds and the scheduler starts.
+An explicit `SCHEDULER_REFLECTION_DIR` that does not exist is refused at step 4.
 
 ## Uninstall
 
@@ -333,7 +336,7 @@ systemctl stop topsailai_scheduler    # drain runs, then stop
 | `TimeoutStopSec=90` | Exceeds `SCHEDULER_SHUTDOWN_GRACE` (60s) so systemd does not SIGKILL during a legitimate drain. |
 | `KillSignal=SIGTERM` | The signal the scheduler handles to drain runs; a SIGKILL would abandon them. |
 | `KillMode=process` | systemd's default `control-group` sends the stop signal to every process in the unit's cgroup, so a restart or a package upgrade's `prerm` `systemctl stop` killed runs the scheduler had launched (an agent session still working) before the scheduler could drain them, and a later start could not adopt them. A run is a separate process that outlives the scheduler (Design D11). With `process` only the main process receives the signal and the scheduler drains its own runs. |
-| `ReadWritePaths` | `ProtectSystem=strict` makes the filesystem read-only; the daemon must still write the socket, the task lock files, and the run workspace. |
+| `ReadWritePaths` | `ProtectSystem=strict` makes the filesystem read-only; the daemon must still write the socket, the task lock files, the run workspace, and the work repository the daily task commits into. The reflection folder and the `.git` of the repository that owns it are granted as two separate entries, each with a `-` prefix so a host without a skill tree still starts. |
 | `[Install] WantedBy` | Without it the unit can be started but never enabled. |
 
 ## Single instance

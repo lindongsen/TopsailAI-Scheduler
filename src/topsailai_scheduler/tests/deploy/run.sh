@@ -581,6 +581,121 @@ check_postinst_uses_the_packaged_cli_dir() {
         "a missing configuration file leaves resolution to the renderer"
 }
 
+# check_unit_grants_the_reflection_folder verifies the daily task can write the
+# skill folder and commit in the repository that owns it.
+#
+# The daily task maintains the ai-reflection folder and commits the promoted rule
+# list into the repository that owns it. ProtectSystem=strict makes every path
+# outside ReadWritePaths read-only, so a unit that names neither the folder nor
+# that repository's .git fails the task with EROFS while the unit itself starts
+# and reports active. Measured 2026-12-23..28: Job 2 was blocked every day with
+# "Read-only file system" after the template lost the reflection entry.
+#
+# The skill tree is reached through a view whose name differs per host, so the
+# folder is discovered by its own name under the runtime home and granted in its
+# resolved form: systemd bind-mounts the real inode, so an unresolved path
+# through a symlink would grant the wrong directory.
+check_unit_grants_the_reflection_folder() {
+    printf '\n[unit grants the reflection folder and its repository]\n'
+
+    skills_repo="${WORK}/skills-repo"
+    mkdir -p "${skills_repo}/.git" \
+        "${skills_repo}/software-development/ai-self-improvement-for-coding/ai-reflection"
+    runtime="${WORK}/runtime-home"
+    mkdir -p "${runtime}/skills"
+    ln -s "${skills_repo}" "${runtime}/skills/skills-dev"
+
+    unit=$(render HOME=/root TOPSAILAI_RUNTIME_HOME="${runtime}")
+    rw=$(field "${unit}" ReadWritePaths)
+
+    assert_contains "${rw}" \
+        "-${skills_repo}/software-development/ai-self-improvement-for-coding/ai-reflection" \
+        "the reflection folder is granted in its resolved form"
+    assert_contains "${rw}" "-${skills_repo}/.git" \
+        "the .git of the repository that owns the reflection folder is granted"
+    assert_not_matches "${runtime}/skills/skills-dev" "${rw}" \
+        "the unresolved symlink path is not granted"
+
+    # The folder grant alone is not enough: a commit writes .git/index, .git/HEAD
+    # and the refs, so the repository grant must be a separate entry.
+    assert_equals "2" "$(printf '%s\n' "${rw}" | tr ' ' '\n' |
+        grep -c 'ai-reflection$\|\.git$')" \
+        "the reflection folder and its repository are two separate grants"
+
+    # An explicit value is the operator's assertion about the host, so it wins
+    # over the discovery.
+    unit=$(render HOME=/root TOPSAILAI_RUNTIME_HOME="${runtime}" \
+        SCHEDULER_REFLECTION_DIR=/explicit/reflection)
+    assert_contains "$(field "${unit}" ReadWritePaths)" "-/explicit/reflection" \
+        "an explicit SCHEDULER_REFLECTION_DIR wins over the discovery"
+}
+
+# check_reflection_grant_assertion_fails_without_the_entry is the control case.
+#
+# A suite that passes with or without the change proves nothing about it. The
+# template is copied to a scratch folder with the reflection entries removed,
+# giving the pre-change unit; the same assertion must then see no reflection
+# path at all.
+check_reflection_grant_assertion_fails_without_the_entry() {
+    printf '\n[reflection grant control with the entries removed]\n'
+
+    control="${WORK}/control-reflection"
+    mkdir -p "${control}"
+    cp "${RENDER}" "${control}/render-unit.sh"
+    sed -e 's| -@SCHEDULER_REFLECTION_DIR@ -@SCHEDULER_REFLECTION_GIT_DIR@||' \
+        "${PROJECT_ROOT}/deploy/topsailai_scheduler.service.in" \
+        >"${control}/topsailai_scheduler.service.in"
+
+    control_unit=$(render_with "${control}/render-unit.sh" HOME=/root)
+    assert_not_matches "ai-reflection" "$(field "${control_unit}" ReadWritePaths)" \
+        "the pre-change template grants no reflection folder, so the assertion fails without the entry"
+}
+
+# check_postinst_passes_the_reflection_dir verifies the package install names the
+# folder the operator chose.
+#
+# The postinst renders the unit on the target host, so a value it does not pass
+# on is a value the unit never sees. The renderer is a stub that records what it
+# received: a postinst that reads the variable but drops it would look correct in
+# the source and change nothing.
+check_postinst_passes_the_reflection_dir() {
+    printf '\n[postinst passes the reflection folder]\n'
+
+    postinst="${WORK}/postinst-reflection.sh"
+    sed -e 's/\$\${/${/g' \
+        -e "s|\${lib_home}|${WORK}/libhome|" \
+        -e "s|\${bin_dir}|${WORK}/bin|" \
+        -e "s|\${scheduler_home}|${WORK}/sched|" \
+        -e "s|\${unit_name}|topsailai_scheduler|" \
+        -e "s|/etc/systemd/system|${WORK}/etc|" \
+        -e "s|/lib/systemd/system|${WORK}/lib|" \
+        "${PROJECT_ROOT}/build/template/postinst" >"${postinst}"
+
+    sh -n "${postinst}" 2>"${WORK}/err"
+    assert_exit 0 "$?" "the rendered postinst parses"
+
+    mkdir -p "${WORK}/sched/deploy" "${WORK}/etc" "${WORK}/lib" "${WORK}/home"
+    printf '#!/bin/sh\nprintf "%%s\\n" "${SCHEDULER_REFLECTION_DIR}" >"%s"\n' \
+        "${WORK}/reflection.saw" >"${WORK}/sched/deploy/render-unit.sh"
+    printf 'echo "[Unit]"\necho "Description=stub"\n' \
+        >>"${WORK}/sched/deploy/render-unit.sh"
+    chmod 0755 "${WORK}/sched/deploy/render-unit.sh"
+
+    env -u SCHEDULER_ALLOW_ETC_UNIT -u SCHEDULER_REFLECTION_DIR \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a host without a reflection folder installs"
+    assert_equals "" "$(cat "${WORK}/reflection.saw")" \
+        "an unset reflection folder leaves discovery to the renderer"
+
+    env -u SCHEDULER_ALLOW_ETC_UNIT SCHEDULER_REFLECTION_DIR=/explicit/reflection \
+        HOME="${WORK}/home" PATH="${SUITE_STUB_BIN}:/usr/bin:/bin" \
+        sh "${postinst}" configure >"${WORK}/out" 2>"${WORK}/err"
+    assert_exit 0 "$?" "a host with an explicit reflection folder installs"
+    assert_equals "/explicit/reflection" "$(cat "${WORK}/reflection.saw")" \
+        "an explicit SCHEDULER_REFLECTION_DIR reaches the renderer"
+}
+
 main() {
     printf 'deploy path resolution tests\n'
     printf 'project: %s\n' "${PROJECT_ROOT}"
@@ -597,6 +712,9 @@ main() {
     check_install_refuses_a_missing_work_repo
     check_postinst_refuses_a_shadowing_etc_unit
     check_postinst_uses_the_packaged_cli_dir
+    check_unit_grants_the_reflection_folder
+    check_reflection_grant_assertion_fails_without_the_entry
+    check_postinst_passes_the_reflection_dir
 
     summary
 }

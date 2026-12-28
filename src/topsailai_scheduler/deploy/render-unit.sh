@@ -179,10 +179,75 @@ state_dir=$(require_absolute SCHEDULER_STATE_DIR \
 work_repo=$(require_absolute SCHEDULER_WORK_REPO \
     "$(default_value SCHEDULER_WORK_REPO "$topsailai_home/workspace")")
 
+# reflection_dir_default prints the skill folder the daily task maintains,
+# discovered from the host when the operator did not name one.
+#
+# The folder is operator content under the runtime home, reached through a skill
+# view whose name differs per host: on this host skills-dev is a symlink to the
+# topsailai-skills checkout, on another host the view is named differently or
+# absent. Naming one host's view in the default would put a site value in a
+# published repository, so the folder is found by its own name instead: the
+# ai-reflection directory of the ai-self-improvement-for-coding skill, at either
+# the view/category/skill or the category/skill depth.
+#
+# A host with no skill tree falls back to the install-root default, which does
+# not exist; the template's `-` prefix makes systemd ignore it and install.sh
+# refuses it, so a host without a skill tree still starts the scheduler.
+reflection_dir_default() {
+    for candidate in \
+        "$runtime_home"/skills/*/*/ai-self-improvement-for-coding/ai-reflection \
+        "$runtime_home"/skills/*/ai-self-improvement-for-coding/ai-reflection; do
+        if [ -d "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    printf '%s' "$scheduler_home/skills/ai-reflection"
+}
+
 # The skill folder the daily task maintains. Granted as a directory rather than a
 # single file because its rule list may not exist yet.
 reflection_dir=$(require_absolute SCHEDULER_REFLECTION_DIR \
-    "$(default_value SCHEDULER_REFLECTION_DIR "$scheduler_home/skills/ai-reflection")")
+    "$(default_value SCHEDULER_REFLECTION_DIR "$(reflection_dir_default)")")
+
+# reflection_git_dir_default prints the .git directory of the repository that
+# owns the reflection folder, found by walking up from it.
+#
+# The daily task commits the promoted rule list into that repository, and a
+# commit writes .git/index, .git/HEAD and the refs, so the folder grant alone
+# leaves the commit failing with EROFS. The repository is derived from the
+# folder rather than named by a second variable, because the two must agree: a
+# .git grant for a different repository would leave the unit looking correct
+# while the commit still failed.
+#
+# The walk must run on the resolved path. An unresolved path through a symlink
+# would find the .git of the directory the link lives in (on this host /work)
+# instead of the repository the skill tree belongs to.
+#
+# A folder that is not inside a repository falls back to "$1/.git", which does
+# not exist; the template's `-` prefix makes systemd ignore a missing path, so a
+# host without a skill repository still starts.
+reflection_git_dir_default() {
+    dir=$1
+    while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+        if [ -e "$dir/.git" ]; then
+            printf '%s' "$dir/.git"
+            return 0
+        fi
+        dir=$(dirname -- "$dir")
+    done
+    printf '%s' "$1/.git"
+}
+
+# systemd resolves ReadWritePaths entries, so the reflection folder is granted in
+# its resolved form: on this host the skill tree is reached through a symlink
+# (skills-dev -> the topsailai-skills checkout), and granting the unresolved path
+# would bind-mount the wrong inode. A path that does not exist yet is left as
+# written, because the template's `-` prefix makes systemd ignore it.
+if [ -d "$reflection_dir" ]; then
+    reflection_dir=$(CDPATH= cd -- "$reflection_dir" && pwd -P)
+fi
+reflection_git_dir=$(reflection_git_dir_default "$reflection_dir")
 
 # cli_dir_default prints the folder holding the topsailai CLI the provider
 # invokes by name.
@@ -291,6 +356,7 @@ rendered=$(sed \
     -e "s|@SCHEDULER_RUN_ROOT@|$run_root|g" \
     -e "s|@SCHEDULER_WORK_REPO@|$work_repo|g" \
     -e "s|@SCHEDULER_REFLECTION_DIR@|$reflection_dir|g" \
+    -e "s|@SCHEDULER_REFLECTION_GIT_DIR@|$reflection_git_dir|g" \
     -e "s|@TOPSAILAI_CLI_DIR@|$cli_dir|g" \
     "$template")
 

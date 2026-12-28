@@ -91,22 +91,16 @@ ProtectSystem=strict
 ProtectHome=false
 # ProtectSystem=strict makes the filesystem read-only, so the paths the daemon
 # writes must be listed: the control socket folder, the task lock files, the
-# run workspace, the git directory of the repository the daily task commits
-# into, and that repository's .gitignore. The socket folder is named by its real
-# path because the home directory may be a symlink and systemd resolves
-# ReadWritePaths entries.
+# run workspace, and the repository the daily task commits into. The socket
+# folder is named by its real path because the home directory may be a symlink
+# and systemd resolves ReadWritePaths entries.
 #
-# The git directory is required by the daily task: it runs `git add` and
-# `git commit`, which create .git/index.lock and rewrite .git/index, .git/HEAD
-# and the refs. Without this entry those writes fail with EROFS even though the
-# process is root, because the read-only mount is enforced by the kernel, not by
-# DAC.
-#
-# The .gitignore entry is a single file, not a directory, so systemd bind-mounts
-# that one file read-write and leaves the rest of the repository root read-only.
-# The daily task edits it to keep generated artifacts out of the index. The file
-# must exist before the unit starts, because systemd refuses to bind-mount a
-# missing path.
+# The work repository is granted whole rather than as its .git and .gitignore
+# separately: the daily task runs `git add` and `git commit` there, which create
+# .git/index.lock and rewrite .git/index, .git/HEAD and the refs, and it edits
+# .gitignore to keep generated artifacts out of the index. Without this entry
+# those writes fail with EROFS even though the process is root, because the
+# read-only mount is enforced by the kernel, not by DAC.
 #
 # The ai-reflection folder holds the skill's resident topic map and the promoted
 # rule list the daily task maintains. It is granted as a directory rather than a
@@ -115,6 +109,12 @@ ProtectHome=false
 # the rest of the skill tree stay read-only, so the task cannot rewrite the
 # instructions it is following. The path is written in resolved form because the
 # skill directory may be reached through a symlink chain.
+#
+# The reflection repository's .git directory is a separate grant, because the
+# daily task commits the promoted rule list into the repository that owns the
+# reflection folder. A commit writes .git/index, .git/HEAD and the refs, so the
+# folder alone is not enough. Granting .git rather than the repository root
+# keeps the skill instructions beside the reflection folder read-only.
 #
 # The socket folder is a separate grant from the state folder, and it is the one
 # that matters: the product anchors the control socket to the home directory
@@ -125,20 +125,21 @@ ProtectHome=false
 # The run root is the parent of the tasks folder. A task's own YAML may name a
 # workspace anywhere, so the unit grants the folder that holds both the task
 # files and their run workspaces rather than guessing one workspace path.
-# The last three entries carry a `-` prefix, which is systemd's own marker for
+#
+# The last two entries carry a `-` prefix, which is systemd's own marker for
 # "grant this path when it exists, ignore it when it does not". They are the
 # paths the daily task needs, not the paths the scheduler binary needs: the Go
-# code reads no work repository, so a host without one still runs the scheduler
-# correctly. Without the prefix, a host that has no work repository fails to
-# start with `status=226/NAMESPACE` and `Failed to set up mount namespacing`,
-# because systemd refuses to bind-mount a missing path. Measured 2026-12-14 on
-# systemd 245: the same unit started normally once the prefix was added.
+# code reads no skill tree, so a host without one still runs the scheduler
+# correctly. Without the prefix, a host that has no skill tree fails to start
+# with `status=226/NAMESPACE` and `Failed to set up mount namespacing`, because
+# systemd refuses to bind-mount a missing path. Measured 2026-12-14 on systemd
+# 245: the same unit started normally once the prefix was added.
 #
 # The prefix is not a way to hide a wrong site value. install.sh still refuses
-# when the work repository it was told about does not exist, because that is an
-# operator naming a path that should be there; the prefix only covers a host
-# where the daily task has no repository to commit into yet.
-ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ @SCHEDULER_WORK_REPO@
+# when the reflection folder it was told about does not exist, because that is
+# an operator naming a path that should be there; the prefix only covers a host
+# where the daily task has no skill tree to maintain yet.
+ReadWritePaths=@SCHEDULER_SOCKET_DIR@ @SCHEDULER_RUN_ROOT@ @SCHEDULER_STATE_DIR@ @SCHEDULER_TASKS_ROOT@ @SCHEDULER_WORK_REPO@ -@SCHEDULER_REFLECTION_DIR@ -@SCHEDULER_REFLECTION_GIT_DIR@
 LimitNOFILE=65536
 
 # [Install] is what makes `systemctl enable` possible. Without it the unit can be
